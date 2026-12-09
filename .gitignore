@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-electron/
+dist-tracker/
+tracker-win/bin/
+tracker-win/obj/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
