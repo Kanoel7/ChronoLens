@@ -33,7 +33,8 @@ export class UpdateService {
   constructor(
     private appRoot: string,
     private backupService: BackupService,
-    private onUpdateAvailable?: (res: UpdateCheckResult) => void
+    private onUpdateAvailable?: (res: UpdateCheckResult) => void,
+    private onBeforeBuild?: () => void
   ) {}
 
   public getCurrentVersion(): string {
@@ -177,7 +178,11 @@ export class UpdateService {
         onProgress?.({ stage: 'install', message: 'Updating dependencies...', percent: 60 });
         await execAsync('npm.cmd install', { cwd: this.appRoot, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
 
-        // 4. Rebuild renderer, Electron backend & native tracker
+        // 4. Stop background tracker so dist-tracker/ChronoLens.Tracker.exe is unlocked during rebuild
+        this.onBeforeBuild?.();
+        await new Promise((r) => setTimeout(r, 400));
+
+        // 5. Rebuild renderer, Electron backend & native tracker
         onProgress?.({ stage: 'build', message: 'Building new version...', percent: 85 });
         await execAsync('npm.cmd run build', { cwd: this.appRoot, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
 

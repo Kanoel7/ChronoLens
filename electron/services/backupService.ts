@@ -71,9 +71,15 @@ export class BackupService {
       const settings = this.chronoDb.getAppSettings();
       fs.mkdirSync(settings.backupDir, { recursive: true });
 
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const filename = `chronolens-${kind}-${stamp}.db`;
+      const now = new Date();
+      const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const ms = String(now.getMilliseconds()).padStart(3, '0');
+      const rand = Math.random().toString(36).slice(2, 6);
+      const filename = `chronolens-${kind}-${stamp}-${ms}-${rand}.db`;
       const targetPath = path.join(settings.backupDir, filename);
+      if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
       const escaped = targetPath.replace(/'/g, "''");
 
       // Atomic hot backup via SQLite VACUUM INTO

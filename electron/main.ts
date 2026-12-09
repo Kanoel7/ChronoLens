@@ -382,9 +382,16 @@ if (!gotLock) {
     aiTagger = new AiTaggerService(chronoDb, authService);
 
     const appRoot = path.resolve(__dirname, '..', '..');
-    updateService = new UpdateService(appRoot, backupService, (res) => {
-      mainWindow?.webContents.send('updates:available', res);
-    });
+    updateService = new UpdateService(
+      appRoot,
+      backupService,
+      (res) => {
+        mainWindow?.webContents.send('updates:available', res);
+      },
+      () => {
+        trackerManager?.stop();
+      }
+    );
     trackerManager = new TrackerManager(
       chronoDb,
       resolveTrackerExePath(appRoot),
