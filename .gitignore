@@ -2,6 +2,8 @@ node_modules/
 dist/
 dist-electron/
 dist-tracker/
+dist-tracker-standalone/
+release/
 tracker-win/bin/
 tracker-win/obj/
 *.db

@@ -35,14 +35,23 @@ let updateService: UpdateService;
 
 const isDev = !app.isPackaged && Boolean(process.env.VITE_DEV_SERVER_URL || process.env.NODE_ENV === 'development');
 
-function createTrayIcon(): Electron.NativeImage {
+function resolveAssetPath(filename: string): string | null {
   const appRoot = path.resolve(__dirname, '..', '..');
   const candidates = [
-    path.join(appRoot, 'assets', 'tray-icon.png'),
-    path.join(appRoot, 'assets', 'chronolens.ico'),
+    path.join(process.resourcesPath || '', 'assets', filename),
+    path.join(appRoot, 'assets', filename),
   ];
   for (const p of candidates) {
-    if (fs.existsSync(p)) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function createTrayIcon(): Electron.NativeImage {
+  const png = resolveAssetPath('tray-icon.png');
+  const ico = resolveAssetPath('chronolens.ico');
+  for (const p of [png, ico]) {
+    if (p) {
       const img = nativeImage.createFromPath(p);
       if (!img.isEmpty()) return img.resize({ width: 16, height: 16 });
     }
@@ -51,9 +60,8 @@ function createTrayIcon(): Electron.NativeImage {
 }
 
 function createWindowIcon(): Electron.NativeImage | string {
-  const appRoot = path.resolve(__dirname, '..', '..');
-  const icoPath = path.join(appRoot, 'assets', 'chronolens.ico');
-  if (fs.existsSync(icoPath)) return icoPath;
+  const icoPath = resolveAssetPath('chronolens.ico');
+  if (icoPath) return icoPath;
   return createTrayIcon();
 }
 

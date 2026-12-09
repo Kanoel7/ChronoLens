@@ -4,6 +4,17 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-818cf8.svg)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-38bdf8.svg)
+[![Latest Release](https://img.shields.io/github/v/release/Kanoel7/ChronoLens?color=34d399&label=Download)](https://github.com/Kanoel7/ChronoLens/releases/latest)
+
+---
+
+## Installation (Windows 10 / 11)
+
+1. Go to [**Releases**](https://github.com/Kanoel7/ChronoLens/releases/latest) and download **`ChronoLens-Setup-x.x.x.exe`**.
+2. Run the installer — no Node.js or .NET required (everything is bundled).
+3. **ChronoLens** automatically appears in **Windows Start Menu / Search**, creates a Desktop shortcut, runs quietly in the System Tray, and checks GitHub Releases for future updates.
+
+> **Upgrading?** ChronoLens automatically creates a verified SQLite backup before updating and never touches your database.
 
 ---
 
@@ -30,17 +41,16 @@
   - **Average Day Profile by Hour** — stacked proportional bars showing your typical hourly rhythm with the dominant activity on top.
   - **AI Period Recap** — token-efficient chronological narrative of any week, month, or year in your chosen language.
 - **Read-Only ManicTime Importer**: safely migrates existing `ManicTimeReports.db` history incrementally without modifying it.
-- **Local-First & Resilient**: SQLite (WAL + versioned migrations), custom database drive/folder migration, and automated weekly hot backups (`VACUUM INTO` + `PRAGMA integrity_check`).
+- **Local-First & Resilient**: SQLite (WAL + versioned migrations), custom database drive/folder migration, automated weekly hot backups (`VACUUM INTO` + `PRAGMA integrity_check`), and built-in GitHub Releases auto-updater.
 
 ---
 
-## Quick Start (Windows)
+## Build from Source
 
 ### Prerequisites
 - [Node.js 22+](https://nodejs.org/)
-- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) (for building the native Windows tracker)
+- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)
 
-### Install & Run
 ```bash
 git clone https://github.com/Kanoel7/ChronoLens.git
 cd ChronoLens
@@ -49,11 +59,9 @@ npm run build
 npm start
 ```
 
-Or double-click `Launch-ChronoLens.cmd` after building.
-
-### Development Mode
+To build the standalone Windows `.exe` installer locally:
 ```bash
-npm run dev
+npm run dist
 ```
 
 ---
