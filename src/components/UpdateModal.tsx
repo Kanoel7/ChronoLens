@@ -42,7 +42,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ updateInfo, onClose })
             </div>
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">
-                ChronoLens {updateInfo.releaseName || `v${updateInfo.latestVersion}`} is available
+                {updateInfo.releaseName && updateInfo.releaseName.toLowerCase().includes('chronolens')
+                  ? `${updateInfo.releaseName} is available`
+                  : `ChronoLens ${updateInfo.releaseName || `v${updateInfo.latestVersion}`} is available`}
               </h3>
               <p className="text-xs text-zinc-400 mt-0.5 font-mono">
                 v{updateInfo.currentVersion} → v{updateInfo.latestVersion}

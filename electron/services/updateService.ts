@@ -1,5 +1,5 @@
 import { app, shell } from 'electron';
-import { execFile } from 'child_process';
+import { exec, execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,6 +7,7 @@ import { promisify } from 'util';
 import { UpdateCheckResult, UpdateProgressEvent } from '../../shared/types';
 import { BackupService } from './backupService';
 
+const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 const GITHUB_REPO = 'Kanoel7/ChronoLens';
@@ -68,7 +69,7 @@ export class UpdateService {
 
   public async checkForUpdates(): Promise<UpdateCheckResult> {
     const currentVersion = this.getCurrentVersion();
-    const canSelfUpdateViaGit = fs.existsSync(path.join(this.appRoot, '.git'));
+    const canSelfUpdateViaGit = !app.isPackaged && fs.existsSync(path.join(this.appRoot, '.git'));
     const checkedAt = new Date().toISOString();
 
     try {
@@ -156,7 +157,7 @@ export class UpdateService {
     onProgress?: (p: UpdateProgressEvent) => void
   ): Promise<{ ok: boolean; error?: string }> {
     const latest = this.lastResult || (await this.checkForUpdates());
-    const canGit = fs.existsSync(path.join(this.appRoot, '.git'));
+    const canGit = !app.isPackaged && fs.existsSync(path.join(this.appRoot, '.git'));
 
     try {
       // 1. Always take a verified safety backup before updating
@@ -169,16 +170,16 @@ export class UpdateService {
       if (canGit) {
         // 2. Pull latest release from GitHub
         onProgress?.({ stage: 'fetch', message: 'Pulling latest release from GitHub...', percent: 35 });
-        await execFileAsync('git', ['fetch', '--tags', 'origin'], { cwd: this.appRoot });
-        await execFileAsync('git', ['pull', '--ff-only', 'origin', 'main'], { cwd: this.appRoot });
+        await execFileAsync('git', ['fetch', '--tags', 'origin'], { cwd: this.appRoot, windowsHide: true });
+        await execFileAsync('git', ['pull', '--ff-only', 'origin', 'main'], { cwd: this.appRoot, windowsHide: true });
 
-        // 3. Install any updated dependencies
+        // 3. Install any updated dependencies (use exec/cmd.exe on Windows to avoid Node 22+ spawn EPERM on .cmd)
         onProgress?.({ stage: 'install', message: 'Updating dependencies...', percent: 60 });
-        await execFileAsync('npm.cmd', ['install'], { cwd: this.appRoot, shell: true });
+        await execAsync('npm.cmd install', { cwd: this.appRoot, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
 
         // 4. Rebuild renderer, Electron backend & native tracker
         onProgress?.({ stage: 'build', message: 'Building new version...', percent: 85 });
-        await execFileAsync('npm.cmd', ['run', 'build'], { cwd: this.appRoot, shell: true });
+        await execAsync('npm.cmd run build', { cwd: this.appRoot, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
 
         onProgress?.({ stage: 'relaunch', message: 'Update complete! Restarting ChronoLens...', percent: 100 });
         setTimeout(() => {
