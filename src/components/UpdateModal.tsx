@@ -113,7 +113,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ updateInfo, onClose })
               className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium bg-indigo-500/30 text-indigo-100 border border-indigo-400/40 hover:bg-indigo-500/40 disabled:opacity-50"
             >
               {updating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowUpCircle className="w-3.5 h-3.5" />}
-              {updating ? 'Updating...' : updateInfo.canSelfUpdateViaGit ? 'Update & Restart' : 'Download Release'}
+              {updating
+                ? 'Updating...'
+                : updateInfo.canSelfUpdateViaGit || updateInfo.installerUrl
+                  ? 'Update & Restart'
+                  : 'Download Release'}
             </button>
           </div>
         </div>

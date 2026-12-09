@@ -190,7 +190,7 @@ export default function App() {
             <div className="w-2.5 h-2.5 rounded-full border-2 border-[#0b0b10]" />
           </div>
           <span className="text-xs font-semibold tracking-wide text-zinc-100">ChronoLens</span>
-          <span className="text-[10px] text-zinc-500 font-mono">v1.0.2</span>
+          <span className="text-[10px] text-zinc-500 font-mono">v1.0.3</span>
         </div>
 
         {/* Live Tracker Status Pill + Update Pill */}
@@ -294,6 +294,17 @@ export default function App() {
                 Press <span className="font-mono text-zinc-300">Ctrl+Alt+T</span> anywhere
               </div>
             </div>
+            {updateInfo?.updateAvailable && (
+              <button
+                onClick={() => setUpdateModalOpen(true)}
+                className="flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-100 border border-indigo-400/35 shadow-sm shadow-indigo-500/15 transition-all"
+                title={`Update available: v${updateInfo.latestVersion}`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-indigo-300 animate-pulse shrink-0" />
+                <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                <span className="truncate">Update v{updateInfo.latestVersion}</span>
+              </button>
+            )}
             <button
               onClick={() => window.chronolens.appQuit()}
               className="flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-zinc-400 hover:text-rose-300 hover:bg-rose-500/10 border border-transparent hover:border-rose-500/20 transition-all"

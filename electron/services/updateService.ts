@@ -1,6 +1,7 @@
 import { app, shell } from 'electron';
 import { execFile } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { UpdateCheckResult, UpdateProgressEvent } from '../../shared/types';
@@ -49,10 +50,10 @@ export class UpdateService {
 
   public startScheduler(): void {
     this.stopScheduler();
-    // Initial check 15s after launch, then every 6 hours
+    // Initial check 3s after launch, then every 6 hours
     setTimeout(() => {
       this.checkForUpdates().catch(() => {});
-    }, 15_000);
+    }, 3_000);
     this.timer = setInterval(() => {
       this.checkForUpdates().catch(() => {});
     }, 6 * 60 * 60 * 1000);
@@ -187,9 +188,53 @@ export class UpdateService {
         return { ok: true };
       }
 
-      // Packaged mode without .git -> open installer or GitHub Release page
-      const targetUrl = latest.installerUrl || latest.releaseUrl || `https://github.com/${GITHUB_REPO}/releases/latest`;
-      onProgress?.({ stage: 'download', message: 'Opening GitHub Release download in browser...', percent: 100 });
+      // Packaged mode without .git -> download Windows .exe installer directly with live progress and launch it
+      if (latest.installerUrl) {
+        onProgress?.({ stage: 'download', message: `Downloading ChronoLens v${latest.latestVersion}...`, percent: 30 });
+        const resp = await fetch(latest.installerUrl, {
+          headers: { 'User-Agent': `ChronoLens/${latest.currentVersion}` },
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`Failed to download installer (${resp.status})`);
+        }
+
+        const totalBytes = Number(resp.headers.get('content-length') || 0);
+        const targetExe = path.join(os.tmpdir(), `ChronoLens-Setup-${latest.latestVersion || 'latest'}.exe`);
+        const out = fs.createWriteStream(targetExe);
+        const reader = resp.body.getReader();
+        let downloaded = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            out.write(Buffer.from(value));
+            downloaded += value.byteLength;
+            if (totalBytes > 0) {
+              const pct = Math.min(95, 30 + Math.round((downloaded / totalBytes) * 65));
+              onProgress?.({
+                stage: 'download',
+                message: `Downloading installer (${Math.round(downloaded / 1048576)} / ${Math.round(totalBytes / 1048576)} MB)...`,
+                percent: pct,
+              });
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          out.end(() => resolve());
+          out.on('error', reject);
+        });
+
+        onProgress?.({ stage: 'relaunch', message: 'Launching installer...', percent: 100 });
+        await shell.openPath(targetExe);
+        setTimeout(() => {
+          app.quit();
+        }, 700);
+        return { ok: true };
+      }
+
+      const targetUrl = latest.releaseUrl || `https://github.com/${GITHUB_REPO}/releases/latest`;
+      onProgress?.({ stage: 'download', message: 'Opening GitHub Release page...', percent: 100 });
       await shell.openExternal(targetUrl);
       return { ok: true };
     } catch (err) {
