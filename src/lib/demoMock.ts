@@ -341,5 +341,23 @@ export function installDemoMockIfNeeded(): void {
     onTrackerStatus: () => () => {},
     onAwayReturn: () => () => {},
     onQuickTagHotkey: () => () => {},
+    checkForUpdates: async () => ({
+      ok: true,
+      currentVersion: '1.0.0',
+      latestVersion: '1.0.0',
+      updateAvailable: false,
+      releaseName: null,
+      releaseNotes: null,
+      releaseUrl: 'https://github.com/Kanoel7/ChronoLens/releases',
+      publishedAt: null,
+      installerUrl: null,
+      canSelfUpdateViaGit: true,
+      checkedAt: new Date().toISOString(),
+    }),
+    getLastUpdateCheck: async () => null,
+    applyUpdate: async () => ({ ok: true }),
+    openReleasePage: noop,
+    onUpdateAvailable: () => () => {},
+    onUpdateProgress: () => () => {},
   } as ChronoLensApi;
 }

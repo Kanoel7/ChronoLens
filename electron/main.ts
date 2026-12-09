@@ -17,6 +17,7 @@ import { BackupService } from './services/backupService';
 import { importFromManicTime } from './services/manictimeImporter';
 import { OpenAIAuthService } from './services/openaiAuth';
 import { resolveTrackerExePath, TrackerManager } from './services/trackerManager';
+import { UpdateService } from './services/updateService';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -30,6 +31,7 @@ let backupService: BackupService;
 let authService: OpenAIAuthService;
 let aiTagger: AiTaggerService;
 let trackerManager: TrackerManager;
+let updateService: UpdateService;
 
 const isDev = !app.isPackaged && Boolean(process.env.VITE_DEV_SERVER_URL || process.env.NODE_ENV === 'development');
 
@@ -343,6 +345,19 @@ function registerIpcHandlers(): void {
     refreshTrayMenu();
     return trackerManager.getStatus();
   });
+
+  // Auto-Updater (GitHub Releases)
+  ipcMain.handle('updates:check', () => updateService.checkForUpdates());
+  ipcMain.handle('updates:getLast', () => updateService.getLastResult());
+  ipcMain.handle('updates:apply', () =>
+    updateService.applyUpdate((progress) => {
+      mainWindow?.webContents.send('updates:progress', progress);
+    })
+  );
+  ipcMain.handle('updates:openReleasePage', async (_e, url?: string) => {
+    const { shell } = await import('electron');
+    await shell.openExternal(url || 'https://github.com/Kanoel7/ChronoLens/releases');
+  });
 }
 
 // Single-instance lock
@@ -359,6 +374,9 @@ if (!gotLock) {
     aiTagger = new AiTaggerService(chronoDb, authService);
 
     const appRoot = path.resolve(__dirname, '..', '..');
+    updateService = new UpdateService(appRoot, backupService, (res) => {
+      mainWindow?.webContents.send('updates:available', res);
+    });
     trackerManager = new TrackerManager(
       chronoDb,
       resolveTrackerExePath(appRoot),
@@ -380,6 +398,7 @@ if (!gotLock) {
     trackerManager.start();
     backupService.startScheduler();
     aiTagger.startScheduler();
+    updateService.startScheduler();
   });
 
   app.on('before-quit', () => {
@@ -388,6 +407,7 @@ if (!gotLock) {
     trackerManager?.stop();
     backupService?.stopScheduler();
     aiTagger?.stopScheduler();
+    updateService?.stopScheduler();
     chronoDb?.close();
   });
 }

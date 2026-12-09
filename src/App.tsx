@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowUpCircle,
   BarChart3,
   Clock,
   Minus,
@@ -22,6 +23,7 @@ import type {
   TagDefinition,
   TagRule,
   TrackerStatus,
+  UpdateCheckResult,
 } from '../shared/types';
 import { AwayDialogModal } from './components/AwayDialogModal';
 import { BatchAiTagModal } from './components/BatchAiTagModal';
@@ -32,6 +34,7 @@ import { StatisticsView } from './components/StatisticsView';
 import { TagBlockModal } from './components/TagBlockModal';
 import { TagsView } from './components/TagsView';
 import { TimelineView } from './components/TimelineView';
+import { UpdateModal } from './components/UpdateModal';
 import { formatDateStr } from './lib/format';
 
 type NavTab = 'timeline' | 'statistics' | 'insights' | 'search' | 'tags' | 'settings';
@@ -63,6 +66,8 @@ export default function App() {
 
   const [awayEvent, setAwayEvent] = useState<AwayReturnEvent | null>(null);
   const [batchAiOpen, setBatchAiOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   const loadTagsAndRules = useCallback(async () => {
     const [t, r] = await Promise.all([
@@ -96,9 +101,15 @@ export default function App() {
   useEffect(() => {
     loadTagsAndRules();
     window.chronolens.getTrackerStatus().then(setTracker);
+    window.chronolens.getLastUpdateCheck().then((res) => {
+      if (res?.updateAvailable) setUpdateInfo(res);
+    });
 
     const unsubStatus = window.chronolens.onTrackerStatus(setTracker);
     const unsubAway = window.chronolens.onAwayReturn((evt) => setAwayEvent(evt));
+    const unsubUpdate = window.chronolens.onUpdateAvailable((res) => {
+      if (res.updateAvailable) setUpdateInfo(res);
+    });
     const unsubQuickTag = window.chronolens.onQuickTagHotkey(() => {
       const now = Date.now();
       setBlockModal({ mode: 'create', startTs: now - 30 * 60_000, endTs: now });
@@ -107,6 +118,7 @@ export default function App() {
     return () => {
       unsubStatus();
       unsubAway();
+      unsubUpdate();
       unsubQuickTag();
     };
   }, [loadTagsAndRules]);
@@ -181,8 +193,18 @@ export default function App() {
           <span className="text-[10px] text-zinc-500 font-mono">v1.0</span>
         </div>
 
-        {/* Live Tracker Status Pill */}
+        {/* Live Tracker Status Pill + Update Pill */}
         <div className="titlebar-no-drag flex items-center gap-2">
+          {updateInfo?.updateAvailable && (
+            <button
+              onClick={() => setUpdateModalOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/40 text-[11px] font-medium text-indigo-100 transition-all"
+              title="A new GitHub Release is available"
+            >
+              <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-300" />
+              Update v{updateInfo.latestVersion}
+            </button>
+          )}
           {tracker && (
             <button
               onClick={async () => {
@@ -337,6 +359,10 @@ export default function App() {
               onDataChanged={async () => {
                 await Promise.all([loadTimeline(date), loadTagsAndRules()]);
               }}
+              onOpenUpdateModal={(info) => {
+                setUpdateInfo(info);
+                setUpdateModalOpen(true);
+              }}
             />
           )}
         </main>
@@ -388,6 +414,11 @@ export default function App() {
             await Promise.all([loadTimeline(date), loadTagsAndRules()]);
           }}
         />
+      )}
+
+      {/* Update Available Modal */}
+      {updateModalOpen && updateInfo && (
+        <UpdateModal updateInfo={updateInfo} onClose={() => setUpdateModalOpen(false)} />
       )}
 
       {/* Away Return Dialog */}

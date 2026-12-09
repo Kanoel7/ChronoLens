@@ -316,3 +316,24 @@ export interface PeriodRecapResult {
   highlights?: string[];
   error?: string;
 }
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  installerUrl: string | null;
+  canSelfUpdateViaGit: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: 'backup' | 'fetch' | 'install' | 'build' | 'download' | 'relaunch' | 'done' | 'error';
+  message: string;
+  percent: number;
+}

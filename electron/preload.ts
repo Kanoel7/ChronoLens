@@ -24,6 +24,8 @@ import type {
   TagDefinition,
   TagRule,
   TrackerStatus,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from '../shared/types';
 
 export interface ChronoLensApi {
@@ -95,6 +97,13 @@ export interface ChronoLensApi {
   onTrackerStatus: (cb: (status: TrackerStatus) => void) => () => void;
   onAwayReturn: (cb: (evt: AwayReturnEvent) => void) => () => void;
   onQuickTagHotkey: (cb: () => void) => () => void;
+
+  checkForUpdates: () => Promise<UpdateCheckResult>;
+  getLastUpdateCheck: () => Promise<UpdateCheckResult | null>;
+  applyUpdate: () => Promise<{ ok: boolean; error?: string }>;
+  openReleasePage: (url?: string) => Promise<void>;
+  onUpdateAvailable: (cb: (res: UpdateCheckResult) => void) => () => void;
+  onUpdateProgress: (cb: (p: UpdateProgressEvent) => void) => () => void;
 }
 
 const api: ChronoLensApi = {
@@ -175,6 +184,21 @@ const api: ChronoLensApi = {
     const listener = () => cb();
     ipcRenderer.on('hotkey:quickTag', listener);
     return () => ipcRenderer.removeListener('hotkey:quickTag', listener);
+  },
+
+  checkForUpdates: () => ipcRenderer.invoke('updates:check'),
+  getLastUpdateCheck: () => ipcRenderer.invoke('updates:getLast'),
+  applyUpdate: () => ipcRenderer.invoke('updates:apply'),
+  openReleasePage: (url) => ipcRenderer.invoke('updates:openReleasePage', url),
+  onUpdateAvailable: (cb) => {
+    const listener = (_e: unknown, res: UpdateCheckResult) => cb(res);
+    ipcRenderer.on('updates:available', listener);
+    return () => ipcRenderer.removeListener('updates:available', listener);
+  },
+  onUpdateProgress: (cb) => {
+    const listener = (_e: unknown, p: UpdateProgressEvent) => cb(p);
+    ipcRenderer.on('updates:progress', listener);
+    return () => ipcRenderer.removeListener('updates:progress', listener);
   },
 };
 

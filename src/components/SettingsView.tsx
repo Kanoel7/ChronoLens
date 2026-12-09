@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowUpCircle,
   Camera,
   CheckCircle2,
   Database,
@@ -19,11 +20,13 @@ import type {
   ManicTimeImportProgress,
   ManicTimeImportResult,
   OpenAIAuthStatus,
+  UpdateCheckResult,
 } from '../../shared/types';
 import { formatBytes } from '../lib/format';
 
 interface SettingsViewProps {
   onDataChanged: () => Promise<void>;
+  onOpenUpdateModal?: (info: UpdateCheckResult) => void;
 }
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -45,7 +48,7 @@ const FALLBACK_MODELS: AvailableAiModel[] = [
   { id: 'gpt-6-luna', label: 'GPT-6-Luna', description: 'Fast and affordable model for easier tasks.', defaultReasoningLevel: 'medium', reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
 ];
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged, onOpenUpdateModal }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [auth, setAuth] = useState<OpenAIAuthStatus | null>(null);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
@@ -64,6 +67,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged }) => 
 
   const [storageMsg, setStorageMsg] = useState<string | null>(null);
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const loadModels = async (currentSettings?: AppSettings) => {
     setModelsLoading(true);
@@ -96,6 +101,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged }) => 
     setSettings(s);
     setAuth(a);
     setBackups(b);
+    window.chronolens.getLastUpdateCheck().then((u) => u && setUpdateCheck(u));
     loadModels(s);
   };
 
@@ -694,6 +700,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged }) => 
             )}
           </div>
         </div>
+      </section>
+      {/* 5. App Updates (GitHub Releases) */}
+      <section className="glass-panel rounded-2xl p-5 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <ArrowUpCircle className="w-4 h-4 text-indigo-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">Software Updates (GitHub Releases)</h2>
+              <p className="text-[11px] text-zinc-500">
+                Automatically checks <span className="font-mono text-zinc-400">Kanoel7/ChronoLens</span> for new releases and backs up your database before updating
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={async () => {
+                setCheckingUpdate(true);
+                try {
+                  const res = await window.chronolens.checkForUpdates();
+                  setUpdateCheck(res);
+                } finally {
+                  setCheckingUpdate(false);
+                }
+              }}
+              disabled={checkingUpdate}
+              className="glass-card glass-card-hover flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-zinc-200 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              {checkingUpdate ? 'Checking...' : 'Check for Updates'}
+            </button>
+
+            {updateCheck?.updateAvailable && (
+              <button
+                onClick={() => onOpenUpdateModal?.(updateCheck)}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-indigo-500/25 text-indigo-100 border border-indigo-400/35 hover:bg-indigo-500/35"
+              >
+                <ArrowUpCircle className="w-3.5 h-3.5" />
+                Update to v{updateCheck.latestVersion}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {updateCheck && (
+          <div className="text-xs text-zinc-400 glass-card rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {updateCheck.error
+                ? `Check failed: ${updateCheck.error}`
+                : updateCheck.updateAvailable
+                  ? `New version available: v${updateCheck.currentVersion} → v${updateCheck.latestVersion}`
+                  : `You are up to date (v${updateCheck.currentVersion}).`}
+            </span>
+            <button
+              onClick={() => window.chronolens.openReleasePage(updateCheck.releaseUrl || undefined)}
+              className="text-[11px] text-indigo-300 hover:text-indigo-200"
+            >
+              GitHub Releases →
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );
