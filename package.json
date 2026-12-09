@@ -1,6 +1,6 @@
 {
   "name": "chronolens",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "ChronoLens — Modern AI-powered Windows time tracker & ManicTime replacement",
   "main": "dist-electron/electron/main.js",
   "scripts": {

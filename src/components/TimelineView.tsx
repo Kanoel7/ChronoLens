@@ -182,9 +182,11 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   ) => {
     return items.map((it) => {
       const leftPct = ((it.startTs - dayStartTs) / DAY_MS) * 100;
-      const widthPct = Math.max(((it.endTs - it.startTs) / DAY_MS) * 100, 0.08);
+      const rawWidthPct = Math.max(((it.endTs - it.startTs) / DAY_MS) * 100, 0);
       const color = it.color || '#818cf8';
-      const showLabel = widthPct * zoom > 3.2;
+      const scaledWidthPct = rawWidthPct * zoom;
+      const showLabel = scaledWidthPct > 3.2;
+      const useGap = clickable && scaledWidthPct > 0.45;
 
       return (
         <div
@@ -196,26 +198,27 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
           }}
           style={{
             left: `${leftPct}%`,
-            width: `${widthPct}%`,
-            backgroundColor: clickable ? hexToRgba(color, 0.24) : hexToRgba(color, 0.65),
-            borderColor: clickable ? hexToRgba(color, 0.65) : 'transparent',
-            borderLeftColor: color,
+            width: useGap ? `calc(${rawWidthPct}% - 1px)` : `${rawWidthPct}%`,
+            backgroundColor: clickable ? hexToRgba(color, 0.26) : hexToRgba(color, 0.65),
+            boxShadow: clickable
+              ? `inset 2px 0 0 ${color}, inset 0 0 0 1px ${hexToRgba(color, 0.55)}`
+              : undefined,
           }}
-          className={`absolute top-1 bottom-1 rounded-[5px] overflow-hidden transition-opacity ${heightClass} ${
+          className={`absolute top-1 bottom-1 rounded-[4px] overflow-hidden min-w-0 p-0 transition-opacity ${heightClass} ${
             clickable
-              ? 'border border-l-[3px] cursor-pointer hover:brightness-125 flex items-center px-2 gap-1.5'
+              ? 'cursor-pointer hover:brightness-125 flex items-center'
               : 'pointer-events-none'
           }`}
         >
           {clickable && showLabel && (
-            <>
+            <div className="flex items-center gap-1.5 px-2 min-w-0 w-full overflow-hidden">
               <span className="text-[11px] font-medium text-zinc-100 truncate">{it.name}</span>
               {it.isAiUnreviewed && (
                 <span className="shrink-0 text-[9px] px-1 py-0.5 rounded bg-indigo-500/30 text-indigo-200 border border-indigo-400/30">
                   AI
                 </span>
               )}
-            </>
+            </div>
           )}
         </div>
       );
