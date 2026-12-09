@@ -26,6 +26,102 @@ function isNewerVersion(latest: string, current: string): boolean {
   return a3 > b3;
 }
 
+/**
+ * Resolves a Windows CLI tool even when the Electron GUI process has a minimal PATH
+ * (e.g. launched from Start Menu, Startup, or with nvm/volta/scoop/custom installs).
+ */
+export function resolveWindowsTool(executableNames: string[], extraDirs: string[]): string | null {
+  const envPathDirs = (process.env.PATH || process.env.Path || '')
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  const searchDirs = Array.from(new Set([...envPathDirs, ...extraDirs.filter(Boolean)]));
+
+  for (const dir of searchDirs) {
+    for (const exe of executableNames) {
+      const candidate = path.join(dir, exe);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // ignore inaccessible paths
+      }
+    }
+  }
+  return null;
+}
+
+export function discoverBuildTools(): {
+  gitExe: string | null;
+  npmCmd: string | null;
+  dotnetExe: string | null;
+  enrichedEnv: NodeJS.ProcessEnv;
+} {
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+
+  const nodeDirs = [
+    path.join(programFiles, 'nodejs'),
+    path.join(programFilesX86, 'nodejs'),
+    path.join(localAppData, 'Volta', 'bin'),
+    path.join(home, 'scoop', 'shims'),
+    path.join(appData, 'nvm', 'current'),
+    'C:\\nvm4w\\nodejs',
+    path.join(localAppData, 'Programs', 'nodejs'),
+  ];
+
+  const gitDirs = [
+    path.join(programFiles, 'Git', 'cmd'),
+    path.join(programFiles, 'Git', 'bin'),
+    path.join(programFilesX86, 'Git', 'cmd'),
+    'C:\\Apps\\Git\\cmd',
+    path.join(localAppData, 'Programs', 'Git', 'cmd'),
+    path.join(home, 'scoop', 'shims'),
+  ];
+
+  const dotnetDirs = [
+    path.join(programFiles, 'dotnet'),
+    path.join(home, '.dotnet'),
+  ];
+
+  const gitExe = resolveWindowsTool(['git.exe'], gitDirs);
+  const npmCmd = resolveWindowsTool(['npm.cmd'], nodeDirs);
+  const dotnetExe = resolveWindowsTool(['dotnet.exe'], dotnetDirs);
+
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const systemDirs = [
+    path.join(systemRoot, 'System32'),
+    systemRoot,
+    path.join(systemRoot, 'System32', 'Wbem'),
+  ];
+
+  const extraPathDirs = [
+    ...[gitExe, npmCmd, dotnetExe]
+      .filter((p): p is string => Boolean(p))
+      .map((p) => path.dirname(p)),
+    ...systemDirs,
+  ];
+
+  const currentPath = process.env.PATH || process.env.Path || '';
+  const mergedPath = Array.from(new Set([...extraPathDirs, ...currentPath.split(path.delimiter).filter(Boolean)])).join(
+    path.delimiter
+  );
+
+  const enrichedEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: mergedPath,
+    Path: mergedPath,
+  };
+  delete enrichedEnv.ELECTRON_RUN_AS_NODE;
+
+  return { gitExe, npmCmd, dotnetExe, enrichedEnv };
+}
+
 export class UpdateService {
   private timer: NodeJS.Timeout | null = null;
   private lastResult: UpdateCheckResult | null = null;
@@ -68,9 +164,16 @@ export class UpdateService {
     }
   }
 
+  private canRunGitUpdate(): boolean {
+    if (app.isPackaged) return false;
+    if (!fs.existsSync(path.join(this.appRoot, '.git'))) return false;
+    const tools = discoverBuildTools();
+    return Boolean(tools.gitExe && tools.npmCmd);
+  }
+
   public async checkForUpdates(): Promise<UpdateCheckResult> {
     const currentVersion = this.getCurrentVersion();
-    const canSelfUpdateViaGit = !app.isPackaged && fs.existsSync(path.join(this.appRoot, '.git'));
+    const canSelfUpdateViaGit = this.canRunGitUpdate();
     const checkedAt = new Date().toISOString();
 
     try {
@@ -154,11 +257,86 @@ export class UpdateService {
     }
   }
 
+  private async runCmdUtf8(command: string, env: NodeJS.ProcessEnv): Promise<void> {
+    await execAsync(`chcp 65001 >nul && ${command}`, {
+      cwd: this.appRoot,
+      env,
+      windowsHide: true,
+      maxBuffer: 15 * 1024 * 1024,
+    });
+  }
+
+  private async downloadAndLaunchInstaller(
+    latest: UpdateCheckResult,
+    onProgress?: (p: UpdateProgressEvent) => void
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!latest.installerUrl) {
+      const targetUrl = latest.releaseUrl || `https://github.com/${GITHUB_REPO}/releases/latest`;
+      onProgress?.({ stage: 'download', message: 'Opening GitHub Release page...', percent: 100 });
+      await shell.openExternal(targetUrl);
+      return { ok: true };
+    }
+
+    onProgress?.({ stage: 'download', message: `Downloading ChronoLens v${latest.latestVersion}...`, percent: 30 });
+    const resp = await fetch(latest.installerUrl, {
+      headers: { 'User-Agent': `ChronoLens/${latest.currentVersion}` },
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`Failed to download installer (${resp.status})`);
+    }
+
+    const totalBytes = Number(resp.headers.get('content-length') || 0);
+    const targetExe = path.join(os.tmpdir(), `ChronoLens-Setup-${latest.latestVersion || 'latest'}.exe`);
+    if (fs.existsSync(targetExe)) {
+      try {
+        fs.unlinkSync(targetExe);
+      } catch {
+        // ignore
+      }
+    }
+    const out = fs.createWriteStream(targetExe);
+    const reader = resp.body.getReader();
+    let downloaded = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        out.write(Buffer.from(value));
+        downloaded += value.byteLength;
+        if (totalBytes > 0) {
+          const pct = Math.min(95, 30 + Math.round((downloaded / totalBytes) * 65));
+          onProgress?.({
+            stage: 'download',
+            message: `Downloading installer (${Math.round(downloaded / 1048576)} / ${Math.round(totalBytes / 1048576)} MB)...`,
+            percent: pct,
+          });
+        }
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      out.end(() => resolve());
+      out.on('error', reject);
+    });
+
+    this.onBeforeBuild?.();
+    onProgress?.({ stage: 'relaunch', message: 'Launching installer...', percent: 100 });
+    const openErr = await shell.openPath(targetExe);
+    if (openErr) {
+      throw new Error(`Could not launch installer: ${openErr}`);
+    }
+    setTimeout(() => {
+      app.quit();
+    }, 700);
+    return { ok: true };
+  }
+
   public async applyUpdate(
     onProgress?: (p: UpdateProgressEvent) => void
   ): Promise<{ ok: boolean; error?: string }> {
     const latest = this.lastResult || (await this.checkForUpdates());
-    const canGit = !app.isPackaged && fs.existsSync(path.join(this.appRoot, '.git'));
+    const tools = discoverBuildTools();
+    const canGit = !app.isPackaged && fs.existsSync(path.join(this.appRoot, '.git')) && Boolean(tools.gitExe && tools.npmCmd);
 
     try {
       // 1. Always take a verified safety backup before updating
@@ -168,81 +346,69 @@ export class UpdateService {
         throw new Error(`Pre-update backup failed: ${b.error}`);
       }
 
-      if (canGit) {
-        // 2. Pull latest release from GitHub
-        onProgress?.({ stage: 'fetch', message: 'Pulling latest release from GitHub...', percent: 35 });
-        await execFileAsync('git', ['fetch', '--tags', 'origin'], { cwd: this.appRoot, windowsHide: true });
-        await execFileAsync('git', ['pull', '--ff-only', 'origin', 'main'], { cwd: this.appRoot, windowsHide: true });
-
-        // 3. Install any updated dependencies (use exec/cmd.exe on Windows to avoid Node 22+ spawn EPERM on .cmd)
-        onProgress?.({ stage: 'install', message: 'Updating dependencies...', percent: 60 });
-        await execAsync('npm.cmd install', { cwd: this.appRoot, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
-
-        // 4. Stop background tracker so dist-tracker/ChronoLens.Tracker.exe is unlocked during rebuild
-        this.onBeforeBuild?.();
-        await new Promise((r) => setTimeout(r, 400));
-
-        // 5. Rebuild renderer, Electron backend & native tracker
-        onProgress?.({ stage: 'build', message: 'Building new version...', percent: 85 });
-        await execAsync('npm.cmd run build', { cwd: this.appRoot, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
-
-        onProgress?.({ stage: 'relaunch', message: 'Update complete! Restarting ChronoLens...', percent: 100 });
-        setTimeout(() => {
-          app.relaunch({ args: app.isPackaged ? [] : [this.appRoot] });
-          app.exit(0);
-        }, 800);
-        return { ok: true };
-      }
-
-      // Packaged mode without .git -> download Windows .exe installer directly with live progress and launch it
-      if (latest.installerUrl) {
-        onProgress?.({ stage: 'download', message: `Downloading ChronoLens v${latest.latestVersion}...`, percent: 30 });
-        const resp = await fetch(latest.installerUrl, {
-          headers: { 'User-Agent': `ChronoLens/${latest.currentVersion}` },
-        });
-        if (!resp.ok || !resp.body) {
-          throw new Error(`Failed to download installer (${resp.status})`);
-        }
-
-        const totalBytes = Number(resp.headers.get('content-length') || 0);
-        const targetExe = path.join(os.tmpdir(), `ChronoLens-Setup-${latest.latestVersion || 'latest'}.exe`);
-        const out = fs.createWriteStream(targetExe);
-        const reader = resp.body.getReader();
-        let downloaded = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            out.write(Buffer.from(value));
-            downloaded += value.byteLength;
-            if (totalBytes > 0) {
-              const pct = Math.min(95, 30 + Math.round((downloaded / totalBytes) * 65));
-              onProgress?.({
-                stage: 'download',
-                message: `Downloading installer (${Math.round(downloaded / 1048576)} / ${Math.round(totalBytes / 1048576)} MB)...`,
-                percent: pct,
-              });
-            }
+      if (canGit && tools.gitExe && tools.npmCmd) {
+        try {
+          // 2. Pull latest release from GitHub
+          onProgress?.({ stage: 'fetch', message: 'Pulling latest release from GitHub...', percent: 35 });
+          await execFileAsync(tools.gitExe, ['fetch', '--tags', 'origin'], {
+            cwd: this.appRoot,
+            env: tools.enrichedEnv,
+            windowsHide: true,
+          });
+          // Clean lockfile drift if any so fast-forward pull doesn't abort
+          try {
+            await execFileAsync(tools.gitExe, ['checkout', '--', 'package-lock.json'], {
+              cwd: this.appRoot,
+              env: tools.enrichedEnv,
+              windowsHide: true,
+            });
+          } catch {
+            // ignore
           }
-        }
-        await new Promise<void>((resolve, reject) => {
-          out.end(() => resolve());
-          out.on('error', reject);
-        });
+          await execFileAsync(tools.gitExe, ['pull', '--ff-only', 'origin', 'main'], {
+            cwd: this.appRoot,
+            env: tools.enrichedEnv,
+            windowsHide: true,
+          });
 
-        onProgress?.({ stage: 'relaunch', message: 'Launching installer...', percent: 100 });
-        await shell.openPath(targetExe);
-        setTimeout(() => {
-          app.quit();
-        }, 700);
-        return { ok: true };
+          // 3. Install any updated dependencies using resolved absolute npm.cmd
+          onProgress?.({ stage: 'install', message: 'Updating dependencies...', percent: 60 });
+          await this.runCmdUtf8(`"${tools.npmCmd}" install`, tools.enrichedEnv);
+
+          // 4. Stop background tracker so dist-tracker/ChronoLens.Tracker.exe is unlocked
+          this.onBeforeBuild?.();
+          await new Promise((r) => setTimeout(r, 500));
+
+          // 5. Rebuild renderer, Electron backend (and tracker if dotnet SDK is available)
+          onProgress?.({ stage: 'build', message: 'Building new version...', percent: 85 });
+          await this.runCmdUtf8(`"${tools.npmCmd}" run build:renderer`, tools.enrichedEnv);
+          await this.runCmdUtf8(`"${tools.npmCmd}" run build:electron`, tools.enrichedEnv);
+          if (tools.dotnetExe) {
+            await this.runCmdUtf8(`"${tools.npmCmd}" run build:tracker`, tools.enrichedEnv);
+          }
+
+          onProgress?.({ stage: 'relaunch', message: 'Update complete! Restarting ChronoLens...', percent: 100 });
+          setTimeout(() => {
+            app.relaunch({ args: app.isPackaged ? [] : [this.appRoot] });
+            app.exit(0);
+          }, 800);
+          return { ok: true };
+        } catch (gitErr) {
+          // Automatic seamless fallback to standalone .exe installer if git/npm rebuild fails on this machine
+          if (latest.installerUrl) {
+            onProgress?.({
+              stage: 'download',
+              message: 'Switching to standalone installer download...',
+              percent: 25,
+            });
+            return await this.downloadAndLaunchInstaller(latest, onProgress);
+          }
+          throw gitErr;
+        }
       }
 
-      const targetUrl = latest.releaseUrl || `https://github.com/${GITHUB_REPO}/releases/latest`;
-      onProgress?.({ stage: 'download', message: 'Opening GitHub Release page...', percent: 100 });
-      await shell.openExternal(targetUrl);
-      return { ok: true };
+      // Packaged mode or missing git/npm -> download & launch standalone Windows .exe installer
+      return await this.downloadAndLaunchInstaller(latest, onProgress);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onProgress?.({ stage: 'error', message: msg, percent: 0 });
