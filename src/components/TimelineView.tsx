@@ -49,11 +49,39 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 }) => {
   const [zoom, setZoom] = useState<number>(1);
   const [hoverXRatio, setHoverXRatio] = useState<number | null>(null);
+  const [hoverPx, setHoverPx] = useState<number | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
   const [dragStartRatio, setDragStartRatio] = useState<number | null>(null);
   const [dragCurrentRatio, setDragCurrentRatio] = useState<number | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const trackContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingAnchorRef = useRef<{ ratio: number; clientOffsetX: number } | null>(null);
+  const panStartRef = useRef<{ clientX: number; scrollLeft: number } | null>(null);
+
+  // Smooth Right-Click (or Middle-Click) drag-to-pan across the zoomed timeline
+  useEffect(() => {
+    if (!isPanning) return;
+
+    const onWindowMouseMove = (e: MouseEvent) => {
+      const start = panStartRef.current;
+      const el = scrollContainerRef.current;
+      if (!start || !el) return;
+      const dx = e.clientX - start.clientX;
+      el.scrollLeft = Math.max(0, start.scrollLeft - dx);
+    };
+
+    const onWindowMouseUp = () => {
+      panStartRef.current = null;
+      setIsPanning(false);
+    };
+
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+    };
+  }, [isPanning]);
 
   // Smooth mouse-wheel zoom centered on cursor (Shift+Wheel pans horizontally)
   useEffect(() => {
@@ -145,6 +173,19 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
 
+  const handleTimelineMouseDown = (e: React.MouseEvent) => {
+    // Right mouse button (2) or Middle mouse button (1) -> grab & pan horizontally
+    if (e.button === 2 || e.button === 1) {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      e.preventDefault();
+      panStartRef.current = { clientX: e.clientX, scrollLeft: el.scrollLeft };
+      setIsPanning(true);
+      setHoverXRatio(null);
+      setHoverPx(null);
+    }
+  };
+
   const handleTagTrackMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0 || !data) return;
     const r = getRatioFromMouse(e.clientX);
@@ -153,8 +194,14 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   };
 
   const handleTrackMouseMove = (e: React.MouseEvent) => {
-    const r = getRatioFromMouse(e.clientX);
+    if (isPanning) return;
+    const el = trackContainerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const px = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const r = rect.width > 0 ? px / rect.width : 0;
     setHoverXRatio(r);
+    setHoverPx(Math.round(px));
     if (dragStartRatio !== null) {
       setDragCurrentRatio(r);
     }
@@ -359,11 +406,17 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
         <div className="flex items-center justify-between text-xs text-zinc-400">
           <span className="font-medium text-zinc-300">24-Hour Activity Timeline</span>
           <span className="text-[11px] text-zinc-500">
-            Scroll wheel to zoom • <span className="text-zinc-400">Shift + Wheel</span> to pan • Drag on <span className="text-zinc-300">Tags</span> to create block
+            Scroll to zoom • <span className="text-zinc-400">Right-drag</span> to pan • Left-drag on <span className="text-zinc-300">Tags</span> to create block
           </span>
         </div>
 
-        <div ref={scrollContainerRef} className="overflow-x-auto pb-2">
+        <div
+          ref={scrollContainerRef}
+          onMouseDown={handleTimelineMouseDown}
+          onContextMenu={(e) => e.preventDefault()}
+          style={{ isolation: 'isolate', contain: 'paint' }}
+          className={`overflow-x-auto pb-2 ${isPanning ? 'cursor-grabbing' : ''}`}
+        >
           <div
             ref={trackContainerRef}
             style={{ width: `${zoom * 100}%`, minWidth: '100%' }}
@@ -371,6 +424,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             onMouseMove={handleTrackMouseMove}
             onMouseLeave={() => {
               setHoverXRatio(null);
+              setHoverPx(null);
               if (dragStartRatio !== null) handleTrackMouseUp();
             }}
             onMouseUp={handleTrackMouseUp}
@@ -454,11 +508,15 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
               </div>
             ) : null}
 
-            {/* Vertical hover scrubber */}
-            {hoverXRatio !== null && (
+            {/* Vertical hover scrubber (GPU-composited integer transform prevents backdrop-filter repaint trails) */}
+            {hoverPx !== null && !isPanning && (
               <div
-                style={{ left: `${hoverXRatio * 100}%` }}
-                className="absolute top-6 bottom-0 w-px bg-indigo-400/70 pointer-events-none z-20"
+                style={{
+                  left: 0,
+                  transform: `translate3d(${hoverPx}px, 0, 0)`,
+                  willChange: 'transform',
+                }}
+                className="absolute top-6 bottom-0 w-px bg-indigo-400/75 pointer-events-none z-20"
               />
             )}
           </div>
