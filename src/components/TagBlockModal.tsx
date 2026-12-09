@@ -102,10 +102,9 @@ export const TagBlockModal: React.FC<TagBlockModalProps> = ({
               className="w-full px-3 py-2 rounded-xl bg-white/[0.04] border border-white/[0.09] text-sm text-zinc-100 outline-none focus:border-indigo-400/60"
             />
             {tags.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mt-1 max-h-24 overflow-y-auto">
+              <div className="flex flex-wrap gap-1.5 mt-1 max-h-36 overflow-y-auto pr-1">
                 {tags
                   .filter((t) => !t.isArchived)
-                  .slice(0, 14)
                   .map((t) => (
                     <button
                       type="button"

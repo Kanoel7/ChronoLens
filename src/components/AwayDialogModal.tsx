@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Clock, Coffee, X } from 'lucide-react';
 import type { AwayReturnEvent, TagDefinition } from '../../shared/types';
 import { formatDuration, formatTime } from '../lib/format';
@@ -16,13 +16,15 @@ export const AwayDialogModal: React.FC<AwayDialogModalProps> = ({
   onClose,
   onTagAway,
 }) => {
-  const [tagName, setTagName] = useState('Resting');
+  const activeTags = useMemo(() => tags.filter((t) => !t.isArchived), [tags]);
+  const defaultTag = useMemo(() => {
+    const rest = activeTags.find((t) => t.name.toLowerCase() === 'resting');
+    return rest?.name ?? activeTags[0]?.name ?? '';
+  }, [activeTags]);
+
+  const [tagName, setTagName] = useState(defaultTag);
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
-
-  const quickTags = ['Resting', 'Eyes relaxing', 'Meeting', 'Lunch', ...tags.slice(0, 6).map((t) => t.name)].filter(
-    (v, i, arr) => arr.indexOf(v) === i
-  );
 
   const handleSave = async () => {
     if (!tagName.trim()) return;
@@ -63,24 +65,31 @@ export const AwayDialogModal: React.FC<AwayDialogModalProps> = ({
             type="text"
             value={tagName}
             onChange={(e) => setTagName(e.target.value)}
+            placeholder="Choose a tag below or type a new one..."
             className="w-full px-3 py-2 rounded-xl bg-white/[0.04] border border-white/[0.09] text-sm text-zinc-100 outline-none focus:border-indigo-400/60"
           />
-          <div className="flex flex-wrap gap-1.5">
-            {quickTags.slice(0, 8).map((q) => (
-              <button
-                key={q}
-                type="button"
-                onClick={() => setTagName(q)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] border transition-colors ${
-                  tagName === q
-                    ? 'bg-indigo-500/25 border-indigo-400/40 text-indigo-100'
-                    : 'bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
+          {activeTags.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto pr-1 pt-0.5">
+              {activeTags.map((t) => {
+                const selected = tagName.toLowerCase() === t.name.toLowerCase();
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTagName(t.name)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] border flex items-center gap-1.5 transition-colors ${
+                      selected
+                        ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-100'
+                        : 'bg-white/[0.03] border-white/[0.07] text-zinc-300 hover:text-zinc-100 hover:border-white/[0.15]'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
+                    {t.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <input
@@ -100,8 +109,8 @@ export const AwayDialogModal: React.FC<AwayDialogModalProps> = ({
           </button>
           <button
             onClick={handleSave}
-            disabled={saving}
-            className="px-4 py-2 rounded-xl text-xs font-medium bg-indigo-500/30 text-indigo-100 border border-indigo-400/40 hover:bg-indigo-500/40"
+            disabled={saving || !tagName.trim()}
+            className="px-4 py-2 rounded-xl text-xs font-medium bg-indigo-500/30 text-indigo-100 border border-indigo-400/40 hover:bg-indigo-500/40 disabled:opacity-40"
           >
             {saving ? 'Tagging...' : 'Tag Away Time'}
           </button>
