@@ -65,7 +65,7 @@ export class AiTaggerService {
 
     const dates: string[] = [];
     const cur = new Date(start);
-    while (cur <= end && dates.length < 62) {
+    while (cur <= end && dates.length < 366) {
       dates.push(formatLocalDate(cur.getTime()));
       cur.setDate(cur.getDate() + 1);
     }
@@ -85,6 +85,15 @@ export class AiTaggerService {
         finished,
         cancelled: this.batchCancelRequested,
       });
+    };
+
+    const sleepCancelable = async (ms: number) => {
+      const step = 200;
+      let elapsed = 0;
+      while (elapsed < ms && !this.batchCancelRequested) {
+        await new Promise((r) => setTimeout(r, Math.min(step, ms - elapsed)));
+        elapsed += step;
+      }
     };
 
     emit(0, dates[0] ?? null, false);
@@ -115,15 +124,52 @@ export class AiTaggerService {
         continue;
       }
 
-      if (req.skipAlreadyTagged && day.tags.some((t) => !t.isAiUnreviewed)) {
-        items[i].status = 'skipped-tagged';
-        items[i].message = 'Already has tags';
-        skippedDays++;
-        emit(i + 1, dStr, false);
-        continue;
+      if (req.skipAlreadyTagged) {
+        // Only skip if >= 65% of the day's active time is already covered by confirmed/manual tags.
+        // Days with only a small partial tag will still have their untagged gaps filled by AI!
+        const confirmedTaggedSec = day.tags
+          .filter((t) => !t.isAiUnreviewed)
+          .reduce((acc, t) => acc + Math.max(0, (t.endTs - t.startTs) / 1000), 0);
+        const coverage = day.totalActiveSec > 0 ? confirmedTaggedSec / day.totalActiveSec : 0;
+        if (coverage >= 0.65) {
+          items[i].status = 'skipped-tagged';
+          items[i].message = `Already ${Math.min(100, Math.round(coverage * 100))}% tagged`;
+          skippedDays++;
+          emit(i + 1, dStr, false);
+          continue;
+        }
       }
 
-      const res = await this.autoTagDay(dStr);
+      // Auto-retry up to 2 times on transient rate-limit (429) / 5xx / network errors
+      let res = await this.autoTagDay(dStr);
+      const retryDelays = [3000, 8000];
+      for (let attempt = 0; attempt < retryDelays.length && !res.ok && !this.batchCancelRequested; attempt++) {
+        const errMsg = res.error || '';
+        const isTransient =
+          errMsg.includes('429') ||
+          errMsg.includes('500') ||
+          errMsg.includes('502') ||
+          errMsg.includes('503') ||
+          errMsg.includes('504') ||
+          errMsg.toLowerCase().includes('fetch') ||
+          errMsg.toLowerCase().includes('timeout') ||
+          errMsg.toLowerCase().includes('network') ||
+          errMsg.toLowerCase().includes('unexpected format');
+        if (!isTransient) break;
+        items[i].message = `Retrying (${attempt + 1}/${retryDelays.length})...`;
+        emit(i, dStr, false);
+        await sleepCancelable(retryDelays[attempt]);
+        if (this.batchCancelRequested) break;
+        res = await this.autoTagDay(dStr);
+      }
+
+      if (this.batchCancelRequested) {
+        for (let j = i; j < items.length; j++) {
+          items[j].status = 'cancelled';
+        }
+        break;
+      }
+
       if (res.ok) {
         items[i].status = 'done';
         items[i].blocksCreated = res.blocksCreated;
@@ -136,6 +182,11 @@ export class AiTaggerService {
         failedDays++;
       }
       emit(i + 1, dStr, false);
+
+      // Gentle pacing between API calls so multi-month batches don't trip rate limits
+      if (i < items.length - 1) {
+        await sleepCancelable(350);
+      }
     }
 
     emit(items.length, null, true);

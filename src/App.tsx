@@ -190,7 +190,7 @@ export default function App() {
             <div className="w-2.5 h-2.5 rounded-full border-2 border-[#0b0b10]" />
           </div>
           <span className="text-xs font-semibold tracking-wide text-zinc-100">ChronoLens</span>
-          <span className="text-[10px] text-zinc-500 font-mono">v1.0.9</span>
+          <span className="text-[10px] text-zinc-500 font-mono">v1.0.10</span>
         </div>
 
         {/* Live Tracker Status Pill + Update Pill */}

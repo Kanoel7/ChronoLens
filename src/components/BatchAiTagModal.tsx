@@ -19,7 +19,7 @@ interface BatchAiTagModalProps {
   onDataUpdated: () => Promise<void>;
 }
 
-type RangePreset = 'last-3' | 'this-week' | 'last-7' | 'last-14' | 'this-month' | 'custom';
+type RangePreset = 'last-3' | 'this-week' | 'last-7' | 'last-14' | 'this-month' | 'last-90' | 'custom';
 
 function getPresetDates(preset: RangePreset): { fromDate: string; toDate: string } {
   const now = new Date();
@@ -41,6 +41,8 @@ function getPresetDates(preset: RangePreset): { fromDate: string; toDate: string
       return { fromDate: formatDateStr(new Date(y, m, now.getDate() - 13)), toDate: today };
     case 'this-month':
       return { fromDate: formatDateStr(new Date(y, m, 1)), toDate: today };
+    case 'last-90':
+      return { fromDate: formatDateStr(new Date(y, m, now.getDate() - 89)), toDate: today };
     default:
       return { fromDate: formatDateStr(new Date(y, m, now.getDate() - 6)), toDate: today };
   }
@@ -52,6 +54,7 @@ const PRESETS: Array<{ id: RangePreset; label: string }> = [
   { id: 'last-7', label: 'Last 7 Days' },
   { id: 'last-14', label: 'Last 14 Days' },
   { id: 'this-month', label: 'This Month' },
+  { id: 'last-90', label: 'Last 3 Months' },
 ];
 
 export const BatchAiTagModal: React.FC<BatchAiTagModalProps> = ({
@@ -81,7 +84,7 @@ export const BatchAiTagModal: React.FC<BatchAiTagModalProps> = ({
     const [fy, fm, fd] = fromDate.split('-').map(Number);
     const [ty, tm, td] = toDate.split('-').map(Number);
     const diff = Math.round((new Date(ty, tm - 1, td).getTime() - new Date(fy, fm - 1, fd).getTime()) / 86_400_000) + 1;
-    return Math.max(0, Math.min(62, diff));
+    return Math.max(0, Math.min(366, diff));
   }, [fromDate, toDate]);
 
   const handleStart = async () => {
@@ -208,7 +211,7 @@ export const BatchAiTagModal: React.FC<BatchAiTagModalProps> = ({
               onChange={(e) => setSkipAlreadyTagged(e.target.checked)}
               className="accent-indigo-500"
             />
-            Skip days that already have confirmed/manual tags
+            Skip days that are already mostly tagged (≥ 65% of active time)
           </label>
         </div>
 
@@ -218,9 +221,9 @@ export const BatchAiTagModal: React.FC<BatchAiTagModalProps> = ({
             <div className="flex items-center justify-between text-xs">
               <span className="text-zinc-300">
                 {running && progress.currentDate
-                  ? `Tagging ${progress.currentDate}...`
+                  ? `Tagging ${progress.currentDate} (${progress.currentIndex + 1}/${progress.totalDays})...`
                   : result
-                    ? `Done: ${result.taggedDays} tagged, ${result.skippedDays} skipped, ${result.totalBlocksCreated} blocks created`
+                    ? `Done: ${result.taggedDays} tagged, ${result.skippedDays} skipped${result.failedDays > 0 ? `, ${result.failedDays} failed` : ''}, ${result.totalBlocksCreated} blocks created`
                     : 'Preparing...'}
               </span>
               <span className="font-mono text-indigo-300">{pct}%</span>
