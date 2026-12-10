@@ -263,6 +263,7 @@ export function installDemoMockIfNeeded(): void {
       lastBackupAt: '2026-12-07T20:00:00Z',
       awayThresholdMinutes: 5,
       awayDialogEnabled: true,
+      awayDialogMinMinutes: 20,
       autostartEnabled: true,
       globalHotkey: 'CommandOrControl+Alt+T',
       screenshotsEnabled: false,

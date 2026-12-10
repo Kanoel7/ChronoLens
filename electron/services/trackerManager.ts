@@ -131,6 +131,7 @@ export class TrackerManager {
   private handleTick(msg: TrackerTickMsg): void {
     const settings = this.chronoDb.getAppSettings();
     const awayThresholdSec = Math.max(1, settings.awayThresholdMinutes) * 60;
+    const awayDialogMinSec = Math.max(1, settings.awayDialogMinMinutes) * 60;
     const idleSec = msg.idleSeconds ?? 0;
     const isAway = idleSec >= awayThresholdSec;
     const ts = msg.ts ?? Date.now();
@@ -143,7 +144,7 @@ export class TrackerManager {
       this.wasAway = false;
       if (this.awayStartedAt && settings.awayDialogEnabled) {
         const durationSec = Math.round((ts - this.awayStartedAt) / 1000);
-        if (durationSec >= awayThresholdSec) {
+        if (durationSec >= awayDialogMinSec) {
           this.onAwayReturn?.({
             awayStartTs: this.awayStartedAt,
             awayEndTs: ts,

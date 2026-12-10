@@ -191,6 +191,7 @@ export interface AppSettings {
   lastBackupAt: string | null;
   awayThresholdMinutes: number;
   awayDialogEnabled: boolean;
+  awayDialogMinMinutes: number;
   autostartEnabled: boolean;
   globalHotkey: string;
   screenshotsEnabled: boolean;

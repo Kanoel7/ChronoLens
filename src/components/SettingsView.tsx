@@ -649,8 +649,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged, onOpe
               Show Away Dialog when returning to PC
             </label>
 
+            {settings.awayDialogEnabled && (
+              <div className="flex items-center gap-2 pl-5">
+                <span className="text-zinc-400">Show popup only if away ≥ (minutes):</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={480}
+                  value={settings.awayDialogMinMinutes}
+                  onChange={(e) => update({ awayDialogMinMinutes: Math.max(1, Number(e.target.value) || 20) })}
+                  className="w-16 px-2 py-1 rounded-lg bg-white/[0.04] border border-white/[0.08] text-center text-zinc-100"
+                />
+              </div>
+            )}
+
             <div className="flex items-center gap-2">
-              <span className="text-zinc-400">Away threshold (minutes):</span>
+              <span className="text-zinc-400">Mark as Away after idle (minutes):</span>
               <input
                 type="number"
                 min={1}
