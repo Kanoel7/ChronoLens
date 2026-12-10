@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Calendar, Check, Eye, TrendingUp } from 'lucide-react';
+import { BarChart2, Calendar, Check, Eye, TrendingUp } from 'lucide-react';
 import type { AnalyticsSource, StatsData, StatsGroupBy } from '../../shared/types';
 import { formatDateStr, hexToRgba } from '../lib/format';
+
+type ChartMode = 'line' | 'bars';
 
 type PresetId =
   | 'this-week'
@@ -103,6 +105,7 @@ export const StatisticsView: React.FC = () => {
   const [toDate, setToDate] = useState(initial.toDate);
   const [groupBy, setGroupBy] = useState<StatsGroupBy>(initial.groupBy);
   const [source, setSource] = useState<AnalyticsSource>('tag');
+  const [chartMode, setChartMode] = useState<ChartMode>('line');
   const [smooth, setSmooth] = useState(true);
 
   const [data, setData] = useState<StatsData | null>(null);
@@ -171,11 +174,21 @@ export const StatisticsView: React.FC = () => {
   const plotW = W - PAD.left - PAD.right;
   const plotH = H - PAD.top - PAD.bottom;
 
+  const bucketCount = data?.buckets.length ?? 0;
+
   const maxHours = useMemo(() => {
     let m = 1;
-    for (const s of visibleSeries) {
-      for (const v of s.values) {
-        if (v > m) m = v;
+    if (chartMode === 'bars') {
+      for (let i = 0; i < bucketCount; i++) {
+        let sum = 0;
+        for (const s of visibleSeries) sum += s.values[i] || 0;
+        if (sum > m) m = sum;
+      }
+    } else {
+      for (const s of visibleSeries) {
+        for (const v of s.values) {
+          if (v > m) m = v;
+        }
       }
     }
     // Round up nicely
@@ -183,11 +196,17 @@ export const StatisticsView: React.FC = () => {
     if (m <= 10) return Math.ceil(m);
     if (m <= 50) return Math.ceil(m / 5) * 5;
     return Math.ceil(m / 10) * 10;
-  }, [visibleSeries]);
+  }, [visibleSeries, chartMode, bucketCount]);
 
-  const bucketCount = data?.buckets.length ?? 0;
-  const xFor = (i: number) =>
-    bucketCount <= 1 ? PAD.left + plotW / 2 : PAD.left + (i / (bucketCount - 1)) * plotW;
+  const slotW = bucketCount > 0 ? plotW / bucketCount : plotW;
+  const barW = Math.max(4, Math.min(36, slotW * 0.72));
+
+  const xFor = (i: number) => {
+    if (chartMode === 'bars') {
+      return PAD.left + (i + 0.5) * slotW;
+    }
+    return bucketCount <= 1 ? PAD.left + plotW / 2 : PAD.left + (i / (bucketCount - 1)) * plotW;
+  };
   const yFor = (val: number) => PAD.top + plotH - (val / maxHours) * plotH;
 
   const yTicks = useMemo(() => {
@@ -216,9 +235,11 @@ export const StatisticsView: React.FC = () => {
     const relX = ((e.clientX - rect.left) / rect.width) * W;
     const clamped = Math.max(PAD.left, Math.min(W - PAD.right, relX));
     const idx =
-      bucketCount <= 1
-        ? 0
-        : Math.round(((clamped - PAD.left) / plotW) * (bucketCount - 1));
+      chartMode === 'bars'
+        ? Math.floor(((clamped - PAD.left) / plotW) * bucketCount)
+        : bucketCount <= 1
+          ? 0
+          : Math.round(((clamped - PAD.left) / plotW) * (bucketCount - 1));
     setHoverBucketIdx(Math.max(0, Math.min(bucketCount - 1, idx)));
   };
 
@@ -281,16 +302,6 @@ export const StatisticsView: React.FC = () => {
               </button>
             ))}
           </div>
-
-          <button
-            onClick={() => setSmooth((s) => !s)}
-            className={`glass-card px-3 py-1.5 rounded-xl text-xs font-medium transition-colors ${
-              smooth ? 'text-indigo-200 border-indigo-400/30' : 'text-zinc-400'
-            }`}
-            title="Toggle smooth curve vs sharp line"
-          >
-            {smooth ? 'Smooth' : 'Linear'}
-          </button>
         </div>
       </div>
 
@@ -340,20 +351,62 @@ export const StatisticsView: React.FC = () => {
 
       {/* Main Chart + Tag Selector Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">
-        {/* Interactive Multi-Tag Line Chart */}
+        {/* Interactive Multi-Tag Chart (Line / Stacked Bars) */}
         <div className="xl:col-span-3 glass-panel rounded-2xl p-5 flex flex-col gap-3 relative">
-          <div className="flex items-center justify-between text-xs">
-            <div className="text-zinc-300 font-medium">
-              Hours per {groupBy}{' '}
-              <span className="text-zinc-500 font-normal">
-                ({fromDate} — {toDate})
-              </span>
-            </div>
-            {data && (
-              <div className="text-zinc-400">
-                Total tagged: <span className="font-mono text-indigo-300 font-medium">{data.totalTaggedHours}h</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="text-zinc-300 font-medium">
+                Hours per {groupBy}{' '}
+                <span className="text-zinc-500 font-normal">
+                  ({fromDate} — {toDate})
+                </span>
               </div>
-            )}
+              {data && (
+                <div className="text-zinc-400">
+                  Total: <span className="font-mono text-indigo-300 font-medium">{data.totalTaggedHours}h</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {chartMode === 'line' && (
+                <button
+                  onClick={() => setSmooth((s) => !s)}
+                  className={`glass-card px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors ${
+                    smooth ? 'text-indigo-200 border-indigo-400/30' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Toggle smooth curve vs sharp line"
+                >
+                  {smooth ? 'Smooth' : 'Linear'}
+                </button>
+              )}
+              <div className="glass-card rounded-xl p-0.5 flex items-center gap-0.5">
+                <button
+                  onClick={() => setChartMode('line')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all ${
+                    chartMode === 'line'
+                      ? 'bg-indigo-500/25 text-indigo-100 border border-indigo-400/30'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Line chart"
+                >
+                  <TrendingUp className="w-3 h-3" />
+                  Line
+                </button>
+                <button
+                  onClick={() => setChartMode('bars')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all ${
+                    chartMode === 'bars'
+                      ? 'bg-indigo-500/25 text-indigo-100 border border-indigo-400/30'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Stacked histogram (dominant tag on top)"
+                >
+                  <BarChart2 className="w-3 h-3" />
+                  Bars
+                </button>
+              </div>
+            </div>
           </div>
 
           {loading && !data ? (
@@ -412,79 +465,150 @@ export const StatisticsView: React.FC = () => {
                   </text>
                 ))}
 
-                {/* Series Lines + Subtle Area under hovered series */}
-                {visibleSeries.map((s) => {
-                  const pts = s.values.map((v, i) => ({ x: xFor(i), y: yFor(v) }));
-                  const linePath = smooth
-                    ? buildSmoothPath(pts)
-                    : pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' ');
-                  const isDimmed = hoveredTag !== null && hoveredTag !== s.tagName;
-                  const isFocused = hoveredTag === s.tagName;
-
-                  const areaPath =
-                    pts.length > 1
-                      ? `${linePath} L ${pts[pts.length - 1].x.toFixed(2)} ${yFor(0).toFixed(2)} L ${pts[0].x.toFixed(2)} ${yFor(0).toFixed(2)} Z`
-                      : '';
-
-                  return (
-                    <g key={s.tagName} style={{ opacity: isDimmed ? 0.16 : 1, transition: 'opacity 150ms ease' }}>
-                      {isFocused && areaPath && (
-                        <path d={areaPath} fill={hexToRgba(s.color, 0.14)} stroke="none" />
-                      )}
-                      <path
-                        d={linePath}
-                        fill="none"
-                        stroke={s.color}
-                        strokeWidth={isFocused ? 3 : 2}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                      {bucketCount <= 35 &&
-                        pts.map((p, i) =>
-                          s.values[i] > 0 ? (
-                            <circle
-                              key={i}
-                              cx={p.x}
-                              cy={p.y}
-                              r={hoverBucketIdx === i ? 4.5 : 2.5}
-                              fill={s.color}
-                              stroke="#09090d"
-                              strokeWidth={1.5}
-                            />
-                          ) : null
-                        )}
-                    </g>
-                  );
-                })}
-
-                {/* Hover Crosshair */}
-                {hoverBucketIdx !== null && (
-                  <g>
-                    <line
-                      x1={xFor(hoverBucketIdx)}
-                      x2={xFor(hoverBucketIdx)}
-                      y1={PAD.top}
-                      y2={H - PAD.bottom}
-                      stroke="rgba(129, 140, 248, 0.55)"
-                      strokeWidth={1}
-                      strokeDasharray="3 3"
-                    />
+                {chartMode === 'line' ? (
+                  <>
+                    {/* Series Lines + Subtle Area under hovered series */}
                     {visibleSeries.map((s) => {
-                      const val = s.values[hoverBucketIdx] || 0;
-                      if (val <= 0) return null;
+                      const pts = s.values.map((v, i) => ({ x: xFor(i), y: yFor(v) }));
+                      const linePath = smooth
+                        ? buildSmoothPath(pts)
+                        : pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' ');
+                      const isDimmed = hoveredTag !== null && hoveredTag !== s.tagName;
+                      const isFocused = hoveredTag === s.tagName;
+
+                      const areaPath =
+                        pts.length > 1
+                          ? `${linePath} L ${pts[pts.length - 1].x.toFixed(2)} ${yFor(0).toFixed(2)} L ${pts[0].x.toFixed(2)} ${yFor(0).toFixed(2)} Z`
+                          : '';
+
                       return (
-                        <circle
-                          key={s.tagName}
-                          cx={xFor(hoverBucketIdx)}
-                          cy={yFor(val)}
-                          r={5}
-                          fill={s.color}
-                          stroke="#f4f4f5"
-                          strokeWidth={1.5}
-                        />
+                        <g key={s.tagName} style={{ opacity: isDimmed ? 0.16 : 1, transition: 'opacity 150ms ease' }}>
+                          {isFocused && areaPath && (
+                            <path d={areaPath} fill={hexToRgba(s.color, 0.14)} stroke="none" />
+                          )}
+                          <path
+                            d={linePath}
+                            fill="none"
+                            stroke={s.color}
+                            strokeWidth={isFocused ? 3 : 2}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                          {bucketCount <= 35 &&
+                            pts.map((p, i) =>
+                              s.values[i] > 0 ? (
+                                <circle
+                                  key={i}
+                                  cx={p.x}
+                                  cy={p.y}
+                                  r={hoverBucketIdx === i ? 4.5 : 2.5}
+                                  fill={s.color}
+                                  stroke="#09090d"
+                                  strokeWidth={1.5}
+                                />
+                              ) : null
+                            )}
+                        </g>
                       );
                     })}
-                  </g>
+
+                    {/* Hover Crosshair */}
+                    {hoverBucketIdx !== null && (
+                      <g>
+                        <line
+                          x1={xFor(hoverBucketIdx)}
+                          x2={xFor(hoverBucketIdx)}
+                          y1={PAD.top}
+                          y2={H - PAD.bottom}
+                          stroke="rgba(129, 140, 248, 0.55)"
+                          strokeWidth={1}
+                          strokeDasharray="3 3"
+                        />
+                        {visibleSeries.map((s) => {
+                          const val = s.values[hoverBucketIdx] || 0;
+                          if (val <= 0) return null;
+                          return (
+                            <circle
+                              key={s.tagName}
+                              cx={xFor(hoverBucketIdx)}
+                              cy={yFor(val)}
+                              r={5}
+                              fill={s.color}
+                              stroke="#f4f4f5"
+                              strokeWidth={1.5}
+                            />
+                          );
+                        })}
+                      </g>
+                    )}
+                  </>
+                ) : (
+                  /* Stacked Histogram Bars — smallest at bottom, dominant (largest) tag ALWAYS at the top */
+                  <>
+                    {hoverBucketIdx !== null && (
+                      <rect
+                        x={xFor(hoverBucketIdx) - slotW / 2}
+                        y={PAD.top}
+                        width={slotW}
+                        height={plotH}
+                        fill="rgba(255, 255, 255, 0.035)"
+                        rx={4}
+                      />
+                    )}
+                    {Array.from({ length: bucketCount }, (_, i) => {
+                      const items = visibleSeries
+                        .map((s) => ({ tagName: s.tagName, color: s.color, val: s.values[i] || 0 }))
+                        .filter((x) => x.val > 0)
+                        .sort((a, b) => a.val - b.val); // ascending so largest sits on TOP!
+
+                      if (items.length === 0) return null;
+
+                      const cx = xFor(i);
+                      const barX = cx - barW / 2;
+                      const isColHovered = hoverBucketIdx === i;
+                      let cumVal = 0;
+
+                      return (
+                        <g key={i}>
+                          {items.map((seg, segIdx) => {
+                            const yBottom = yFor(cumVal);
+                            cumVal += seg.val;
+                            const yTop = yFor(cumVal);
+                            const segH = Math.max(1.5, yBottom - yTop);
+                            const isTop = segIdx === items.length - 1;
+                            const isDimmed = hoveredTag !== null && hoveredTag !== seg.tagName;
+
+                            return (
+                              <g
+                                key={seg.tagName}
+                                style={{ opacity: isDimmed ? 0.18 : 1, transition: 'opacity 150ms ease' }}
+                              >
+                                <rect
+                                  x={barX}
+                                  y={yTop}
+                                  width={barW}
+                                  height={Math.max(1, segH - (segIdx > 0 ? 0.75 : 0))}
+                                  rx={isTop ? Math.min(4, barW / 3) : 0}
+                                  fill={hexToRgba(seg.color, isColHovered ? 0.92 : 0.74)}
+                                />
+                                {isTop && (
+                                  <line
+                                    x1={barX + 1}
+                                    x2={barX + barW - 1}
+                                    y1={yTop + 0.75}
+                                    y2={yTop + 0.75}
+                                    stroke={seg.color}
+                                    strokeWidth={2}
+                                    strokeLinecap="round"
+                                  />
+                                )}
+                              </g>
+                            );
+                          })}
+                        </g>
+                      );
+                    })}
+                  </>
                 )}
               </svg>
 
