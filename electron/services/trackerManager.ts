@@ -1,7 +1,8 @@
-import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
+import { ChildProcessByStdio, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
+import type { Readable, Writable } from 'stream';
 import { AwayReturnEvent, TrackerStatus } from '../../shared/types';
 import { ChronoDatabase } from '../db/database';
 
@@ -18,7 +19,8 @@ interface TrackerTickMsg {
 }
 
 export class TrackerManager {
-  private proc: ChildProcessWithoutNullStreams | null = null;
+  private proc: ChildProcessByStdio<Writable, Readable, null> | null = null;
+  private restartTimer: NodeJS.Timeout | null = null;
   private stopping = false;
   private paused = false;
   private wasAway = false;
@@ -54,10 +56,16 @@ export class TrackerManager {
     }
 
     this.stopping = false;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     const child = spawn(this.trackerExePath, [], {
       windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'ignore'],
     });
+    // A write racing with the tracker's exit emits EPIPE here, which would otherwise crash the app
+    child.stdin.on('error', () => {});
     this.proc = child;
     this.status.running = true;
     this.pushConfig();
@@ -67,26 +75,38 @@ export class TrackerManager {
       if (!line.trim()) return;
       try {
         const msg = JSON.parse(line) as TrackerTickMsg;
-        if (msg.type === 'tick' && msg.ts) {
+        // Lines buffered before stop() must not reach a database that is being closed
+        if (msg.type === 'tick' && msg.ts && this.proc === child) {
           this.handleTick(msg);
         }
-      } catch {
-        // ignore malformed line
+      } catch (err) {
+        console.warn('[TrackerManager] Tick ignored:', err instanceof Error ? err.message : err);
       }
     });
 
-    child.on('exit', () => {
+    let ended = false;
+    const onEnd = () => {
+      if (ended) return;
+      ended = true;
+      rl.close();
+      if (this.proc !== child) return; // stopped on purpose or already replaced
       this.proc = null;
       this.status.running = false;
       this.onStatusChange?.(this.getStatus());
       if (!this.stopping) {
-        setTimeout(() => this.start(), 3000);
+        this.restartTimer = setTimeout(() => this.start(), 3000);
       }
-    });
+    };
+    child.on('error', onEnd); // failed to launch (e.g. blocked by antivirus)
+    child.on('exit', onEnd);
   }
 
   public stop(): void {
     this.stopping = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     if (this.proc) {
       try {
         this.proc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n');

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -22,6 +23,23 @@ internal static class Program
     private static string _lastUrlTitle = "";
     private static string? _cachedUrl = null;
     private static DateTime _lastUrlFetchUtc = DateTime.MinValue;
+    private static Task<UrlRead>? _urlTask;
+    private static IntPtr _urlTaskHwnd;
+    private static string _urlTaskTitle = "";
+
+    // Finding the address bar walks the browser's UI tree, so it is done once per window
+    private static IntPtr _addressBarHwnd;
+    private static AutomationElement? _addressBar;
+
+    // Reading version info opens the .exe on disk: once per executable instead of every second
+    private static readonly Dictionary<string, string> AppNameByPath = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly Stream StdOut = Console.OpenStandardOutput();
+    private static readonly ArrayBufferWriter<byte> JsonBuffer = new(2048);
+
+    /// <param name="Url">Address shown by the browser, if any.</param>
+    /// <param name="Editing">The address bar has focus, so its text may be half-typed.</param>
+    private readonly record struct UrlRead(string? Url, bool Editing);
     private static DateTime _lastScreenshotUtc = DateTime.MinValue;
 
     private static readonly HashSet<string> BrowserProcesses = new(StringComparer.OrdinalIgnoreCase)
@@ -51,14 +69,16 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        Console.OutputEncoding = Encoding.UTF8;
-        Console.InputEncoding = Encoding.UTF8;
 
         // Listen for stdin config commands on a background thread
         var stdinThread = new Thread(ReadStdinLoop) { IsBackground = true };
         stdinThread.Start();
 
-        EmitJson(new { type = "ready", pid = Environment.ProcessId });
+        EmitJson(w =>
+        {
+            w.WriteString("type", "ready");
+            w.WriteNumber("pid", Environment.ProcessId);
+        });
 
         while (true)
         {
@@ -71,7 +91,11 @@ internal static class Program
             }
             catch (Exception ex)
             {
-                EmitJson(new { type = "error", message = ex.Message });
+                EmitJson(w =>
+                {
+                    w.WriteString("type", "error");
+                    w.WriteString("message", ex.Message);
+                });
             }
 
             Thread.Sleep(1000);
@@ -82,8 +106,9 @@ internal static class Program
     {
         try
         {
+            using var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
             string? line;
-            while ((line = Console.ReadLine()) != null)
+            while ((line = stdin.ReadLine()) != null)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 try
@@ -118,9 +143,10 @@ internal static class Program
         }
         catch
         {
-            // stdin closed -> parent died -> exit cleanly
-            Environment.Exit(0);
+            // broken pipe
         }
+        // stdin closed -> parent died -> never keep running as an orphan (also while paused)
+        Environment.Exit(0);
     }
 
     private static void PollOnce()
@@ -132,7 +158,6 @@ internal static class Program
         string windowTitle = "";
         string processName = "";
         string appName = "Desktop";
-        string? exePath = null;
         string? url = null;
 
         if (hwnd != IntPtr.Zero)
@@ -141,23 +166,12 @@ internal static class Program
             GetWindowThreadProcessId(hwnd, out uint pid);
             if (pid > 0)
             {
-                (processName, appName, exePath) = GetProcessInfo(pid);
+                (processName, appName) = GetProcessInfo(pid);
             }
 
             if (BrowserProcesses.Contains(processName))
             {
-                bool needsRefresh = hwnd != _lastUrlHwnd
-                    || !string.Equals(windowTitle, _lastUrlTitle, StringComparison.Ordinal)
-                    || (DateTime.UtcNow - _lastUrlFetchUtc).TotalSeconds >= 5;
-
-                if (needsRefresh)
-                {
-                    _lastUrlHwnd = hwnd;
-                    _lastUrlTitle = windowTitle;
-                    _lastUrlFetchUtc = DateTime.UtcNow;
-                    _cachedUrl = TryGetBrowserUrlWithTimeout(hwnd, processName, 350);
-                }
-                url = _cachedUrl;
+                url = GetBrowserUrl(hwnd, windowTitle, processName);
             }
             else
             {
@@ -177,20 +191,20 @@ internal static class Program
             }
         }
 
-        EmitJson(new
+        EmitJson(w =>
         {
-            type = "tick",
-            ts,
-            processName,
-            appName,
-            windowTitle,
-            url,
-            idleSeconds,
-            screenshotPath
+            w.WriteString("type", "tick");
+            w.WriteNumber("ts", ts);
+            w.WriteString("processName", processName);
+            w.WriteString("appName", appName);
+            w.WriteString("windowTitle", windowTitle);
+            w.WriteString("url", url);
+            w.WriteNumber("idleSeconds", idleSeconds);
+            w.WriteString("screenshotPath", screenshotPath);
         });
     }
 
-    private static (string processName, string appName, string? exePath) GetProcessInfo(uint pid)
+    private static (string processName, string appName) GetProcessInfo(uint pid)
     {
         string processName = "";
         string? exePath = null;
@@ -222,13 +236,17 @@ internal static class Program
             }
             catch
             {
-                return ("unknown.exe", "Unknown", null);
+                return ("unknown.exe", "Unknown");
             }
         }
 
         if (FriendlyNames.TryGetValue(processName, out var friendly))
         {
-            return (processName, friendly, exePath);
+            return (processName, friendly);
+        }
+        if (exePath != null && AppNameByPath.TryGetValue(exePath, out var known))
+        {
+            return (processName, known);
         }
 
         string appName = Path.GetFileNameWithoutExtension(processName);
@@ -246,71 +264,132 @@ internal static class Program
             {
                 // fallback to filename
             }
+            if (AppNameByPath.Count >= 512) AppNameByPath.Clear();
+            AppNameByPath[exePath] = appName;
         }
 
-        return (processName, appName, exePath);
+        return (processName, appName);
     }
 
-    private static string? TryGetBrowserUrlWithTimeout(IntPtr hwnd, string processName, int timeoutMs)
+    /// <summary>
+    /// Returns the URL of the foreground browser window. UI Automation can stall, so the read runs on
+    /// a worker with a short wait; a slow read is never duplicated and is picked up by a later tick.
+    /// </summary>
+    private static string? GetBrowserUrl(IntPtr hwnd, string title, string processName)
     {
-        try
+        bool sameTitle = hwnd == _lastUrlHwnd && string.Equals(title, _lastUrlTitle, StringComparison.Ordinal);
+        if (!sameTitle)
         {
-            var task = Task.Run(() => ExtractBrowserUrl(hwnd, processName));
-            if (task.Wait(timeoutMs))
-            {
-                return task.Result;
-            }
+            _lastUrlHwnd = hwnd;
+            _lastUrlTitle = title;
+            _lastUrlFetchUtc = DateTime.MinValue;
+            _cachedUrl = null;
         }
-        catch
+
+        if (_urlTask == null)
         {
-            // ignore UIA timeouts/failures
+            if ((DateTime.UtcNow - _lastUrlFetchUtc).TotalSeconds < 5) return _cachedUrl;
+            _urlTaskHwnd = hwnd;
+            _urlTaskTitle = title;
+            _urlTask = Task.Run(() => ReadBrowserUrl(hwnd, processName));
         }
-        return null;
+
+        if (!_urlTask.Wait(350)) return _cachedUrl;
+
+        var read = _urlTask.Result;
+        bool current = _urlTaskHwnd == hwnd && string.Equals(_urlTaskTitle, title, StringComparison.Ordinal);
+        _urlTask = null;
+        if (current)
+        {
+            _lastUrlFetchUtc = DateTime.UtcNow;
+            // While the user is typing a new address the page (and its title) is still the old one
+            if (!(read.Editing && _cachedUrl != null)) _cachedUrl = read.Url;
+        }
+        return _cachedUrl;
     }
 
-    private static string? ExtractBrowserUrl(IntPtr hwnd, string processName)
+    private static UrlRead ReadBrowserUrl(IntPtr hwnd, string processName)
     {
-        try
+        // A cached element goes stale when the window is rebuilt: look it up again once
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            var root = AutomationElement.FromHandle(hwnd);
-            if (root == null) return null;
-
-            Condition editCondition = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
-            var edits = root.FindAll(TreeScope.Descendants, editCondition);
-            foreach (AutomationElement edit in edits)
+            try
             {
-                string name = edit.Current.Name ?? "";
-                bool looksLikeAddressBar =
-                    name.Contains("Address", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Search", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("URL", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Адрес", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Пошук", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("Поиск", StringComparison.OrdinalIgnoreCase);
-
-                if (!looksLikeAddressBar && !processName.Equals("firefox.exe", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                if (edit.TryGetCurrentPattern(ValuePattern.Pattern, out object patternObj) && patternObj is ValuePattern vp)
+                if (_addressBar == null || _addressBarHwnd != hwnd)
                 {
-                    var val = vp.Current.Value?.Trim();
-                    if (!string.IsNullOrWhiteSpace(val) && (val.Contains('.') || val.StartsWith("http", StringComparison.OrdinalIgnoreCase) || val.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        if (!val.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !val.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                        {
-                            val = "https://" + val;
-                        }
-                        return val;
-                    }
+                    _addressBar = FindAddressBar(hwnd, processName);
+                    _addressBarHwnd = hwnd;
+                }
+                if (_addressBar == null) return default;
+
+                if (_addressBar.TryGetCurrentPattern(ValuePattern.Pattern, out object pattern) && pattern is ValuePattern vp)
+                {
+                    return new UrlRead(NormalizeUrl(vp.Current.Value), _addressBar.Current.HasKeyboardFocus);
                 }
             }
+            catch
+            {
+                // ElementNotAvailableException during tab switches, COM timeouts, ...
+            }
+            _addressBar = null;
         }
-        catch
+        return default;
+    }
+
+    private static string? NormalizeUrl(string? raw)
+    {
+        var val = raw?.Trim();
+        // Spaces mean a search phrase, not an address
+        if (string.IsNullOrEmpty(val) || val.Any(char.IsWhiteSpace)) return null;
+        if (val.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || val.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return val;
+        if (val.Contains("://")) return null; // chrome://, about:, file:// ...
+        return val.Contains('.') || val.StartsWith("localhost", StringComparison.OrdinalIgnoreCase) ? "https://" + val : null;
+    }
+
+    /// <summary>
+    /// Breadth-first search through the browser's own toolbar. Web page content (Document elements) is
+    /// skipped: walking it is slow and makes the browser build accessibility trees for every page.
+    /// </summary>
+    private static AutomationElement? FindAddressBar(IntPtr hwnd, string processName)
+    {
+        bool anyEdit = processName.Equals("firefox.exe", StringComparison.OrdinalIgnoreCase)
+            || processName.Equals("zen.exe", StringComparison.OrdinalIgnoreCase);
+
+        var cache = new CacheRequest { TreeScope = TreeScope.Element };
+        cache.Add(AutomationElement.ControlTypeProperty);
+        cache.Add(AutomationElement.NameProperty);
+
+        var queue = new Queue<AutomationElement>();
+        queue.Enqueue(AutomationElement.FromHandle(hwnd));
+        int visited = 0;
+        while (queue.Count > 0 && visited < 1500)
         {
-            // UIA can throw ElementNotAvailableException during tab switches
+            AutomationElementCollection children;
+            using (cache.Activate())
+            {
+                children = queue.Dequeue().FindAll(TreeScope.Children, Condition.TrueCondition);
+            }
+            foreach (AutomationElement child in children)
+            {
+                visited++;
+                var type = child.Cached.ControlType;
+                if (type == ControlType.Document) continue;
+                if (type == ControlType.Edit && (anyEdit || LooksLikeAddressBar(child.Cached.Name))) return child;
+                queue.Enqueue(child);
+            }
         }
         return null;
     }
+
+    private static bool LooksLikeAddressBar(string? name) =>
+        name != null &&
+        (name.Contains("Address", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Search", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("URL", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Адрес", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Пошук", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Поиск", StringComparison.OrdinalIgnoreCase));
 
     private static string? TryCaptureScreenshot(string dir, int quality)
     {
@@ -371,10 +450,18 @@ internal static class Program
         return (int)(diffMs / 1000);
     }
 
-    private static void EmitJson(object payload)
+    private static void EmitJson(Action<Utf8JsonWriter> writeFields)
     {
-        Console.WriteLine(JsonSerializer.Serialize(payload));
-        Console.Out.Flush();
+        JsonBuffer.ResetWrittenCount();
+        using (var writer = new Utf8JsonWriter(JsonBuffer))
+        {
+            writer.WriteStartObject();
+            writeFields(writer);
+            writer.WriteEndObject();
+        }
+        JsonBuffer.Write("\n"u8);
+        StdOut.Write(JsonBuffer.WrittenSpan);
+        StdOut.Flush();
     }
 
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;

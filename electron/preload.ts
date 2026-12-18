@@ -29,6 +29,10 @@ import type {
 } from '../shared/types';
 
 export interface ChronoLensApi {
+  /** Tells the main process that event listeners are attached, so queued events can be delivered. */
+  rendererReady: () => Promise<void>;
+  /** Keeps the hidden window loaded while it holds unsaved input or a running job. */
+  setKeepAlive: (keep: boolean) => Promise<void>;
   windowMinimize: () => Promise<void>;
   windowMaximize: () => Promise<void>;
   windowClose: () => Promise<void>;
@@ -96,6 +100,7 @@ export interface ChronoLensApi {
 
   onTrackerStatus: (cb: (status: TrackerStatus) => void) => () => void;
   onAwayReturn: (cb: (evt: AwayReturnEvent) => void) => () => void;
+  ackAwayReturn: () => Promise<void>;
   onQuickTagHotkey: (cb: () => void) => () => void;
 
   checkForUpdates: () => Promise<UpdateCheckResult>;
@@ -107,6 +112,8 @@ export interface ChronoLensApi {
 }
 
 const api: ChronoLensApi = {
+  rendererReady: () => ipcRenderer.invoke('renderer:ready'),
+  setKeepAlive: (keep) => ipcRenderer.invoke('window:setKeepAlive', keep),
   windowMinimize: () => ipcRenderer.invoke('window:minimize'),
   windowMaximize: () => ipcRenderer.invoke('window:maximize'),
   windowClose: () => ipcRenderer.invoke('window:close'),
@@ -180,6 +187,7 @@ const api: ChronoLensApi = {
     ipcRenderer.on('tracker:awayReturn', listener);
     return () => ipcRenderer.removeListener('tracker:awayReturn', listener);
   },
+  ackAwayReturn: () => ipcRenderer.invoke('tracker:ackAway'),
   onQuickTagHotkey: (cb) => {
     const listener = () => cb();
     ipcRenderer.on('hotkey:quickTag', listener);

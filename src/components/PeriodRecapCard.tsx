@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { AvailableAiModel, PeriodRecapResult } from '../../shared/types';
 import { formatDateStr } from '../lib/format';
+import { useKeepAlive } from '../lib/keepAlive';
 
 type RecapPreset = 'this-week' | 'this-month' | 'last-90' | 'this-year' | 'last-year' | 'all-time' | 'custom';
 
@@ -83,6 +84,7 @@ export const PeriodRecapCard: React.FC = () => {
   const [generating, setGenerating] = useState(false);
   const [recap, setRecap] = useState<PeriodRecapResult | null>(null);
   const [copied, setCopied] = useState(false);
+  useKeepAlive(generating || recap !== null);
 
   useEffect(() => {
     let active = true;

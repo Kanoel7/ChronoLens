@@ -70,17 +70,23 @@ function extractClaims(accessToken: string, idToken?: string): {
   return { email, accountId, planType };
 }
 
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 function getCodexAuthPath(): string {
   return path.join(os.homedir(), '.codex', 'auth.json');
 }
 
 export class OpenAIAuthService {
   private activeServer: http.Server | null = null;
+  private cancelSignIn: (() => void) | null = null;
+  private refreshInFlight: Promise<{ accessToken: string; accountId: string | null }> | null = null;
 
   constructor(private chronoDb: ChronoDatabase) {}
 
   private loadTokens(): StoredOAuthTokens | null {
-    const raw = this.chronoDb.getSetting('openaiOAuthTokens');
+    const raw = this.chronoDb.getSecret('openaiOAuthTokens');
     if (!raw) return null;
     try {
       return JSON.parse(raw) as StoredOAuthTokens;
@@ -90,7 +96,7 @@ export class OpenAIAuthService {
   }
 
   private saveTokens(tokens: StoredOAuthTokens): void {
-    this.chronoDb.setSetting('openaiOAuthTokens', JSON.stringify(tokens));
+    this.chronoDb.setSecret('openaiOAuthTokens', JSON.stringify(tokens));
     this.chronoDb.setSetting('aiMode', 'chatgpt-oauth');
   }
 
@@ -178,7 +184,7 @@ export class OpenAIAuthService {
   }
 
   public async connectInBrowser(): Promise<{ ok: boolean; status?: OpenAIAuthStatus; error?: string }> {
-    this.stopServer();
+    this.cancelSignIn?.();
 
     const verifier = base64Url(crypto.randomBytes(32));
     const challenge = base64Url(crypto.createHash('sha256').update(verifier).digest());
@@ -201,9 +207,12 @@ export class OpenAIAuthService {
       const finish = (res: { ok: boolean; status?: OpenAIAuthStatus; error?: string }) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timeout);
+        this.cancelSignIn = null;
         this.stopServer();
         resolve(res);
       };
+      this.cancelSignIn = () => finish({ ok: false, error: 'Sign-in was restarted.' });
 
       const timeout = setTimeout(() => {
         finish({ ok: false, error: 'Sign-in timed out after 3 minutes. Please try again.' });
@@ -248,6 +257,7 @@ export class OpenAIAuthService {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: body.toString(),
+            signal: AbortSignal.timeout(30_000),
           });
 
           if (!tokenResp.ok) {
@@ -285,7 +295,7 @@ export class OpenAIAuthService {
               <body style="background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
                 <div style="text-align:center;padding:32px 40px;border-radius:16px;background:rgba(24,24,27,0.85);border:1px solid rgba(255,255,255,0.1)">
                   <h2 style="margin:0 0 8px;font-weight:600">Connected to ChronoLens</h2>
-                  <p style="margin:0;color:#a1a1aa">ChatGPT account linked (${claims.email || 'Active'}). You can close this tab.</p>
+                  <p style="margin:0;color:#a1a1aa">ChatGPT account linked (${escapeHtml(claims.email || 'Active')}). You can close this tab.</p>
                 </div>
               </body>
             </html>
@@ -294,7 +304,8 @@ export class OpenAIAuthService {
           clearTimeout(timeout);
           finish({ ok: true, status: this.getStatus() });
         } catch (err) {
-          clearTimeout(timeout);
+          if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('Sign-in failed. Please return to ChronoLens and try again.');
           finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
         }
       });
@@ -322,6 +333,14 @@ export class OpenAIAuthService {
       return { accessToken: tokens.accessToken, accountId: tokens.accountId };
     }
 
+    // Refresh tokens are single-use: concurrent callers must share one refresh request
+    this.refreshInFlight ??= this.refreshTokens(tokens).finally(() => {
+      this.refreshInFlight = null;
+    });
+    return this.refreshInFlight;
+  }
+
+  private async refreshTokens(tokens: StoredOAuthTokens): Promise<{ accessToken: string; accountId: string | null }> {
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
       client_id: OPENAI_CLIENT_ID,
@@ -332,6 +351,7 @@ export class OpenAIAuthService {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      signal: AbortSignal.timeout(30_000),
     });
 
     if (!resp.ok) {
@@ -393,7 +413,10 @@ export class OpenAIAuthService {
         };
         if (accountId) headers['chatgpt-account-id'] = accountId;
 
-        const resp = await fetch('https://chatgpt.com/backend-api/codex/models?client_version=1.0.0', { headers });
+        const resp = await fetch('https://chatgpt.com/backend-api/codex/models?client_version=1.0.0', {
+          headers,
+          signal: AbortSignal.timeout(20_000),
+        });
         if (resp.ok) {
           const json = (await resp.json()) as {
             models?: Array<{
@@ -422,11 +445,12 @@ export class OpenAIAuthService {
           }
         }
       } else if (status.mode === 'api-key') {
-        const apiKey = this.chronoDb.getSetting('aiApiKey');
+        const apiKey = this.chronoDb.getSecret('aiApiKey');
         const settings = this.chronoDb.getAppSettings();
         const baseUrl = settings.aiApiBaseUrl.replace(/\/+$/, '');
         const resp = await fetch(`${baseUrl}/models`, {
           headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(20_000),
         });
         if (resp.ok) {
           const json = (await resp.json()) as { data?: Array<{ id?: string }> };

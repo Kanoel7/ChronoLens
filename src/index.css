@@ -27,10 +27,10 @@
     #09090d;
 }
 
+/* No backdrop-filter here: the canvas behind is a smooth gradient, so blurring it is invisible
+   but costs a GPU layer per card. */
 .glass-panel {
   background: rgba(18, 18, 24, 0.68);
-  backdrop-filter: blur(24px) saturate(140%);
-  -webkit-backdrop-filter: blur(24px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.07);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.04),
@@ -39,8 +39,6 @@
 
 .glass-card {
   background: rgba(24, 24, 32, 0.55);
-  backdrop-filter: blur(18px) saturate(130%);
-  -webkit-backdrop-filter: blur(18px) saturate(130%);
   border: 1px solid rgba(255, 255, 255, 0.065);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
 }

@@ -1,6 +1,6 @@
 {
   "name": "chronolens",
-  "version": "1.0.10",
+  "version": "1.1.0",
   "description": "ChronoLens — Modern AI-powered Windows time tracker & ManicTime replacement",
   "main": "dist-electron/electron/main.js",
   "scripts": {
@@ -12,7 +12,8 @@
     "build": "npm run build:renderer && npm run build:electron && npm run build:tracker",
     "dist": "npm run build:renderer && npm run build:electron && npm run build:tracker:standalone && electron-builder --win nsis",
     "start": "npm run build:electron && electron .",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "npm run build:electron && node --no-warnings --test tests/*.test.js"
   },
   "build": {
     "appId": "com.chronolens.app",
@@ -23,6 +24,8 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "!**/*.map",
+      "!node_modules/**/*",
       "package.json"
     ],
     "extraResources": [
@@ -60,10 +63,14 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "ChronoLens"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
     }
-  },
-  "dependencies": {
-    "lucide-react": "^0.511.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",
@@ -72,13 +79,14 @@
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
     "concurrently": "^9.1.2",
-    "electron": "^36.2.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwindcss": "^4.1.4",
     "typescript": "^5.8.3",
     "vite": "^6.3.2",
-    "wait-on": "^8.0.3"
+    "wait-on": "^8.0.3",
+    "lucide-react": "^0.511.0"
   }
 }

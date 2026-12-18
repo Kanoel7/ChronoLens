@@ -8,9 +8,16 @@ This repository contains **ChronoLens**, a public MIT-licensed Windows desktop t
 - `electron/db/bootstrap.ts` & `electron/db/database.ts` — Versioned SQLite migrations (`node:sqlite`), timeline/insights/statistics queries, period digest builder.
 - `electron/services/trackerManager.ts` + `tracker-win/Program.cs` — Native Windows foreground window, idle/away, browser tab URL (UI Automation), and optional screenshot tracker.
 - `electron/services/openaiAuth.ts` & `electron/services/aiTagger.ts` — ChatGPT OAuth PKCE (`chatgpt.com/backend-api/codex/models?client_version=1.0.0` & `/codex/responses`), non-overlapping AI auto-tagger (single-day & batch), and token-efficient AI Period Recap.
-- `electron/services/backupService.ts` — Atomic hot SQLite backups (`VACUUM INTO` + `PRAGMA integrity_check`) and rotation.
+- `electron/services/backupService.ts` + `backupWorker.ts` — Atomic hot SQLite backups (`VACUUM INTO` + `PRAGMA integrity_check`, in a worker thread) and rotation.
+- `electron/services/secretCodec.ts` — Encrypts OAuth tokens / API keys at rest (DPAPI). Read and write them only through `chronoDb.getSecret` / `setSecret`.
 - `electron/services/updateService.ts` — GitHub Releases update checker and 1-click updater.
 - `src/` — React UI (`TimelineView`, `StatisticsView`, `InsightsView`, `PeriodRecapCard`, `SearchView`, `TagsView`, `SettingsView`, modals).
+
+## Memory & Performance Invariants
+- The window is **destroyed** after 60s in the tray and is not created at all with `--minimized`. Never assume `mainWindow` exists: push events with `sendToWindow`, queue one-shot events (see `deliverPendingEvents`), and use `useKeepAlive` for UI state that must survive hiding.
+- Register IPC with `handle(...)` in `main.ts` (sender check + in-flight tracking), not `ipcMain.handle`.
+- Query time ranges through `ChronoDatabase.overlapping()`; do not load multi-year ranges with one `.all()`.
+- Open tracker intervals live in memory and are flushed every 10s: call `flushOpenIntervals()` before reading `activities` in new queries.
 
 ## Critical Privacy Rule (Public Repo)
 - **NEVER** commit personal data, usernames, local drive paths, `.db` files, OAuth tokens, API keys, or screenshots taken from real user data.
@@ -21,11 +28,10 @@ When the user asks to ship an update or fix to ChronoLens:
 
 1. **Typecheck & Verify**
    - On Windows PowerShell, use `npm.cmd` if PowerShell execution policy blocks `npm.ps1`.
-   - Run `npm.cmd run typecheck`.
+   - Run `npm.cmd run typecheck` and `npm.cmd test` (database, export, and backup tests on synthetic data).
 
 2. **Bump Version**
-   - Increment `"version"` in `package.json` (e.g., `1.0.1` -> `1.0.2`).
-   - Update the version badge in `src/App.tsx` to match.
+   - Increment `"version"` in `package.json` (e.g., `1.0.1` -> `1.0.2`). The version badge in the UI follows it automatically.
 
 3. **Build Standalone Windows NSIS Installer**
    - Run `npm.cmd run dist` (builds Vite renderer, Electron TypeScript, isolated self-contained tracker in `dist-tracker-standalone/`, and `release/ChronoLens-Setup-<version>.exe`).

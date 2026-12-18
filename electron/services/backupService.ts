@@ -1,18 +1,26 @@
 import fs from 'fs';
 import path from 'path';
+import { Worker } from 'worker_threads';
 import { BackupInfo } from '../../shared/types';
 import { ChronoDatabase } from '../db/database';
+import type { BackupWorkerInput } from './backupWorker';
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { DatabaseSync } = require('node:sqlite') as {
-  DatabaseSync: new (location: string, options?: { readOnly?: boolean }) => {
-    prepare(sql: string): { get(): Record<string, unknown> | undefined };
-    close(): void;
-  };
-};
+function runBackupWorker(input: BackupWorkerInput): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(path.join(__dirname, 'backupWorker.js'), { workerData: input });
+    worker.once('message', (msg: { ok: boolean; error?: string }) => {
+      if (msg.ok) resolve();
+      else reject(new Error(msg.error || 'Backup failed'));
+    });
+    worker.once('error', reject);
+    worker.once('exit', (code) => reject(new Error(`Backup worker exited with code ${code}`)));
+  });
+}
 
 export class BackupService {
   private timer: NodeJS.Timeout | null = null;
+  private startupTimer: NodeJS.Timeout | null = null;
+  private scheduledRunning = false;
 
   constructor(private chronoDb: ChronoDatabase) {}
 
@@ -20,27 +28,36 @@ export class BackupService {
     this.stopScheduler();
     // Check every 30 minutes if scheduled backup is due
     this.timer = setInterval(() => {
-      this.checkAndRunScheduledBackup();
+      void this.checkAndRunScheduledBackup();
     }, 30 * 60 * 1000);
     // Also check 30s after startup
-    setTimeout(() => this.checkAndRunScheduledBackup(), 30_000);
+    this.startupTimer = setTimeout(() => void this.checkAndRunScheduledBackup(), 30_000);
   }
 
   public stopScheduler(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
   }
 
-  public checkAndRunScheduledBackup(): void {
+  public async checkAndRunScheduledBackup(): Promise<void> {
     const settings = this.chronoDb.getAppSettings();
-    if (!settings.backupEnabled) return;
+    if (!settings.backupEnabled || this.scheduledRunning) return;
 
     const intervalMs = Math.max(1, settings.backupIntervalDays) * 24 * 60 * 60 * 1000;
     const lastMs = settings.lastBackupAt ? new Date(settings.lastBackupAt).getTime() : 0;
     if (!lastMs || Date.now() - lastMs >= intervalMs) {
-      this.createBackup('auto');
+      this.scheduledRunning = true;
+      try {
+        await this.createBackup('auto');
+      } finally {
+        this.scheduledRunning = false;
+      }
     }
   }
 
@@ -66,7 +83,10 @@ export class BackupService {
     return files;
   }
 
-  public createBackup(kind: 'manual' | 'auto' | 'pre-restore' = 'manual'): { ok: boolean; backup?: BackupInfo; error?: string } {
+  public async createBackup(
+    kind: 'manual' | 'auto' | 'pre-restore' = 'manual'
+  ): Promise<{ ok: boolean; backup?: BackupInfo; error?: string }> {
+    let partialPath: string | null = null;
     try {
       const settings = this.chronoDb.getAppSettings();
       fs.mkdirSync(settings.backupDir, { recursive: true });
@@ -77,23 +97,13 @@ export class BackupService {
       const rand = Math.random().toString(36).slice(2, 6);
       const filename = `chronolens-${kind}-${stamp}-${ms}-${rand}.db`;
       const targetPath = path.join(settings.backupDir, filename);
-      if (fs.existsSync(targetPath)) {
-        fs.unlinkSync(targetPath);
-      }
-      const escaped = targetPath.replace(/'/g, "''");
+      // Only a complete, verified file gets the .db name that makes it show up as a backup
+      partialPath = `${targetPath}.partial`;
 
-      // Atomic hot backup via SQLite VACUUM INTO
-      this.chronoDb.getRawDb().exec(`VACUUM INTO '${escaped}';`);
-
-      // Verify backup integrity
-      const verifyDb = new DatabaseSync(targetPath, { readOnly: true });
-      const check = verifyDb.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined;
-      verifyDb.close();
-
-      if (check?.integrity_check !== 'ok') {
-        fs.unlinkSync(targetPath);
-        throw new Error('Backup integrity_check failed');
-      }
+      // Atomic hot backup (VACUUM INTO) + integrity_check, off the main thread
+      this.chronoDb.flushOpenIntervals();
+      await runBackupWorker({ sourcePath: this.chronoDb.getDbPath(), targetPath: partialPath });
+      fs.renameSync(partialPath, targetPath);
 
       if (kind !== 'pre-restore') {
         this.chronoDb.setSetting('lastBackupAt', new Date().toISOString());
@@ -111,6 +121,7 @@ export class BackupService {
         },
       };
     } catch (err) {
+      if (partialPath) fs.rmSync(partialPath, { force: true });
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
@@ -129,26 +140,26 @@ export class BackupService {
     }
   }
 
-  public restoreBackup(backupPath: string): { ok: boolean; error?: string } {
+  public async restoreBackup(backupPath: string): Promise<{ ok: boolean; error?: string }> {
+    let closed = false;
     try {
-      if (!fs.existsSync(backupPath)) {
+      if (!this.listBackups().some((b) => b.path === backupPath)) {
         return { ok: false, error: 'Backup file does not exist' };
       }
 
       // 1. Verify source backup integrity first
-      const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
-      const check = verifyDb.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined;
-      verifyDb.close();
-      if (check?.integrity_check !== 'ok') {
-        return { ok: false, error: 'Selected backup file failed integrity_check' };
-      }
+      await runBackupWorker({ sourcePath: null, targetPath: backupPath });
 
-      // 2. Take an automatic safety backup of the current database
-      this.createBackup('pre-restore');
+      // 2. Take an automatic safety backup of the current database; without it nothing is replaced
+      const safety = await this.createBackup('pre-restore');
+      if (!safety.ok) {
+        return { ok: false, error: `Safety backup failed, nothing was changed: ${safety.error}` };
+      }
 
       // 3. Swap database file cleanly
       const targetDbPath = this.chronoDb.getDbPath();
       this.chronoDb.close();
+      closed = true;
 
       // Remove stale WAL/SHM files if present
       for (const suffix of ['-wal', '-shm']) {
@@ -159,13 +170,14 @@ export class BackupService {
 
       fs.copyFileSync(backupPath, targetDbPath);
       this.chronoDb.open();
-      this.chronoDb.resetOpenTrackerIntervals();
       return { ok: true };
     } catch (err) {
-      try {
-        this.chronoDb.open();
-      } catch {
-        // ignore
+      if (closed) {
+        try {
+          this.chronoDb.open();
+        } catch {
+          // ignore
+        }
       }
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }

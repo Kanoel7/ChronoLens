@@ -341,6 +341,9 @@ export function installDemoMockIfNeeded(): void {
     setTrackerPaused: async () => window.chronolens.getTrackerStatus(),
     onTrackerStatus: () => () => {},
     onAwayReturn: () => () => {},
+    ackAwayReturn: noop,
+    rendererReady: noop,
+    setKeepAlive: noop,
     onQuickTagHotkey: () => () => {},
     checkForUpdates: async () => ({
       ok: true,

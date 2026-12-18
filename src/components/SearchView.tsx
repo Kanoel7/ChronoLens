@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, Search } from 'lucide-react';
 import type { SearchResult, TagDefinition, TimelineTrack } from '../../shared/types';
 import { formatDuration, formatTimeWithSec } from '../lib/format';
@@ -25,7 +25,9 @@ export const SearchView: React.FC<SearchViewProps> = ({ tags, onJumpToDate }) =>
   const [loading, setLoading] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
 
+  const searchReq = useRef(0);
   const runSearch = async () => {
+    const req = ++searchReq.current;
     setLoading(true);
     try {
       const res = await window.chronolens.searchActivities({
@@ -37,9 +39,9 @@ export const SearchView: React.FC<SearchViewProps> = ({ tags, onJumpToDate }) =>
         limit: 150,
         offset: 0,
       });
-      setResult(res);
+      if (req === searchReq.current) setResult(res);
     } finally {
-      setLoading(false);
+      if (req === searchReq.current) setLoading(false);
     }
   };
 
@@ -186,7 +188,7 @@ export const SearchView: React.FC<SearchViewProps> = ({ tags, onJumpToDate }) =>
       <div className="glass-panel rounded-2xl overflow-hidden">
         <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
           <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 bg-[#121218]/95 backdrop-blur-md border-b border-white/[0.07] text-zinc-400">
+            <thead className="sticky top-0 bg-[#121218] border-b border-white/[0.07] text-zinc-400">
               <tr>
                 <th className="py-2.5 px-4 font-medium">Date &amp; Time</th>
                 <th className="py-2.5 px-3 font-medium">Track</th>

@@ -11,6 +11,21 @@ import {
 import { ChronoDatabase, formatLocalDate, getDayBounds } from '../db/database';
 import { OpenAIAuthService } from './openaiAuth';
 
+/** Reasoning models can take minutes, but a dead connection must not block tagging forever. */
+const AI_REQUEST_TIMEOUT_MS = 10 * 60_000;
+
+const DEFAULT_TAGS = [
+  'Vibe Coding',
+  'Job',
+  'University',
+  'Unreal Engine 5',
+  'Optimizing Life',
+  'Entertainment',
+  'Resting',
+  'English',
+  'Music',
+];
+
 interface AiTagBlockSuggestion {
   start: string; // "HH:MM"
   end: string;   // "HH:MM"
@@ -259,14 +274,26 @@ export class AiTaggerService {
     // Group into 5-minute buckets for ultra-clean semantic compression
     const bucketMs = 5 * 60 * 1000;
     const lines: string[] = [];
+    const bucketCount = Math.ceil((day.dayEndTs - dayStartTs) / bucketMs); // 276/300 on DST days
 
-    for (let b = 0; b < 288; b++) {
+    // Intervals are assigned to the buckets they touch once, instead of rescanning the whole day
+    const byBucket = <T extends { startTs: number; endTs: number }>(items: T[]): T[][] => {
+      const res: T[][] = Array.from({ length: bucketCount }, () => []);
+      for (const it of items) {
+        const last = Math.min(bucketCount - 1, Math.ceil((it.endTs - dayStartTs) / bucketMs) - 1);
+        for (let b = Math.floor((it.startTs - dayStartTs) / bucketMs); b <= last; b++) res[b].push(it);
+      }
+      return res;
+    };
+    const appsByBucket = byBucket(day.apps);
+    const docsByBucket = byBucket(day.documents);
+
+    for (let b = 0; b < bucketCount; b++) {
       const bStart = dayStartTs + b * bucketMs;
       const bEnd = bStart + bucketMs;
 
       const appDur = new Map<string, { sec: number; titles: Set<string> }>();
-      for (const a of day.apps) {
-        if (a.endTs <= bStart || a.startTs >= bEnd) continue;
+      for (const a of appsByBucket[b]) {
         const overlap = (Math.min(a.endTs, bEnd) - Math.max(a.startTs, bStart)) / 1000;
         if (overlap < 2) continue;
         const cur = appDur.get(a.name) || { sec: 0, titles: new Set<string>() };
@@ -280,8 +307,7 @@ export class AiTaggerService {
       if (appDur.size === 0) continue;
 
       const docDomains = new Set<string>();
-      for (const d of day.documents) {
-        if (d.endTs <= bStart || d.startTs >= bEnd) continue;
+      for (const d of docsByBucket[b]) {
         if (docDomains.size < 3) docDomains.add(d.name);
       }
 
@@ -322,10 +348,21 @@ export class AiTaggerService {
     }
 
     const existingTags = this.chronoDb.listTags().filter((t) => !t.isArchived);
-    const tagListText =
-      existingTags.length > 0
-        ? existingTags.map((t) => t.name).join(', ')
-        : 'Vibe Coding, Job, University, Unreal Engine 5, Optimizing Life, Entertainment, Resting, English, Music';
+    const tagNames = existingTags.length > 0 ? existingTags.map((t) => t.name) : DEFAULT_TAGS;
+    const tagListText = tagNames.join(', ');
+    const allowedTags = settings.aiAllowNewTags ? null : new Set(tagNames.map((n) => n.toLowerCase()));
+
+    const ruleLines = this.chronoDb
+      .listTagRules()
+      .filter((r) => r.enabled && (r.matchApp || r.matchTitle || r.matchUrl))
+      .map((r) => {
+        const conds = [
+          r.matchApp && `app contains "${r.matchApp}"`,
+          r.matchTitle && `window title contains "${r.matchTitle}"`,
+          r.matchUrl && `URL contains "${r.matchUrl}"`,
+        ].filter(Boolean);
+        return `- ${conds.join(' AND ')} => "${r.tagName}"`;
+      });
 
     const examples = this.chronoDb.getHistoricalTagExamples(35);
     const fewShotText =
@@ -351,8 +388,9 @@ export class AiTaggerService {
       'Do not include markdown code fences or extra prose. Blocks must be sorted chronologically and must have start < end.',
     ].join('\n');
 
-    const dayTimeline = this.chronoDb.getDayTimeline(dateStr);
-    const lockedBlocks = dayTimeline.tags.filter((t) => t.source !== 'ai' || !t.isAiUnreviewed);
+    const getLockedBlocks = () =>
+      this.chronoDb.getDayTimeline(dateStr).tags.filter((t) => t.source !== 'ai' || !t.isAiUnreviewed);
+    const lockedBlocks = getLockedBlocks();
     const lockedText =
       lockedBlocks.length > 0
         ? lockedBlocks.map((b) => `- ${fmtHHMM(b.startTs)}-${fmtHHMM(b.endTs)}: "${b.name}" (already tagged, do not overlap)`).join('\n')
@@ -367,6 +405,9 @@ export class AiTaggerService {
       'User historical tag patterns (few-shot reference):',
       fewShotText,
       '',
+      ...(ruleLines.length > 0
+        ? ['User-defined exact rules (highest priority, always follow them):', ...ruleLines, '']
+        : []),
       'Compressed 5-minute activity log for this day:',
       compressed,
     ].join('\n');
@@ -400,9 +441,6 @@ export class AiTaggerService {
         };
       }
 
-      // Clear previous unreviewed AI blocks for that day while keeping manual/confirmed blocks intact
-      this.chronoDb.discardUnreviewedAiTagsForDay(dateStr);
-
       // Parse, sort chronologically, and enforce strict non-overlap against both locked blocks and sibling AI blocks
       const candidates: Array<{ startTs: number; endTs: number; tag: string; notes: string | null; confidence: number }> = [];
       for (const b of parsed.blocks) {
@@ -410,10 +448,11 @@ export class AiTaggerService {
         const sTs = parseHHMMOnDay(dateStr, b.start);
         const eTs = parseHHMMOnDay(dateStr, b.end);
         if (!sTs || !eTs || eTs <= sTs) continue;
+        if (allowedTags && !allowedTags.has(String(b.tag).trim().toLowerCase())) continue;
         candidates.push({
           startTs: sTs,
           endTs: eTs,
-          tag: b.tag.trim(),
+          tag: String(b.tag).trim(),
           notes: b.notes ? String(b.notes).trim() : null,
           confidence: typeof b.confidence === 'number' ? b.confidence : 0.85,
         });
@@ -440,7 +479,8 @@ export class AiTaggerService {
         return next;
       };
 
-      const occupied: Array<{ startTs: number; endTs: number }> = lockedBlocks.map((b) => ({
+      // Re-read: the user may have tagged something by hand while the model was thinking
+      const occupied: Array<{ startTs: number; endTs: number }> = getLockedBlocks().map((b) => ({
         startTs: b.startTs,
         endTs: b.endTs,
       }));
@@ -468,19 +508,22 @@ export class AiTaggerService {
 
       finalBlocks.sort((a, b) => a.startTs - b.startTs);
 
-      let created = 0;
-      for (const b of finalBlocks) {
-        this.chronoDb.createTagBlock({
-          startTs: b.startTs,
-          endTs: b.endTs,
-          tagName: b.tag,
-          notes: b.notes,
-          source: 'ai',
-          aiConfidence: b.confidence,
-          isAiUnreviewed: true,
-        });
-        created++;
-      }
+      // Replace previous unreviewed AI blocks in one step; manual/confirmed blocks stay intact
+      const created = finalBlocks.length;
+      this.chronoDb.transaction(() => {
+        this.chronoDb.discardUnreviewedAiTagsForDay(dateStr);
+        for (const b of finalBlocks) {
+          this.chronoDb.createTagBlock({
+            startTs: b.startTs,
+            endTs: b.endTs,
+            tagName: b.tag,
+            notes: b.notes,
+            source: 'ai',
+            aiConfidence: b.confidence,
+            isAiUnreviewed: true,
+          });
+        }
+      });
 
       return {
         ok: true,
@@ -628,6 +671,7 @@ export class AiTaggerService {
         store: false,
         stream: true,
       }),
+      signal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS),
     });
 
     if (!resp.ok) {
@@ -662,7 +706,7 @@ export class AiTaggerService {
   }
 
   private async callOpenAiApiKey(model: string, systemPrompt: string, userPrompt: string): Promise<string> {
-    const apiKey = this.chronoDb.getSetting('aiApiKey');
+    const apiKey = this.chronoDb.getSecret('aiApiKey');
     const settings = this.chronoDb.getAppSettings();
     const baseUrl = settings.aiApiBaseUrl.replace(/\/+$/, '');
 
@@ -681,6 +725,7 @@ export class AiTaggerService {
           { role: 'user', content: userPrompt },
         ],
       }),
+      signal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS),
     });
 
     if (!resp.ok) {

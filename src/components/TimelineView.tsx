@@ -13,7 +13,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { ActivityInterval, DayTimelineData, TagDefinition } from '../../shared/types';
-import { formatDuration, formatPrettyDate, formatTime, hexToRgba, shiftDateStr } from '../lib/format';
+import { formatDateStr, formatDuration, formatPrettyDate, formatTime, hexToRgba, shiftDateStr } from '../lib/format';
+import { IntervalTrack } from './IntervalTrack';
 
 interface TimelineViewProps {
   date: string;
@@ -31,7 +32,7 @@ interface TimelineViewProps {
   onOpenEditBlock: (block: ActivityInterval) => void;
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 
 export const TimelineView: React.FC<TimelineViewProps> = ({
   date,
@@ -47,6 +48,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
   onOpenCreateBlock,
   onOpenEditBlock,
 }) => {
+  // 23 or 25 hours on days when the clock changes
+  const dayMs = data ? data.dayEndTs - data.dayStartTs : 24 * HOUR_MS;
   const [zoom, setZoom] = useState<number>(1);
   const [hoverXRatio, setHoverXRatio] = useState<number | null>(null);
   const [hoverPx, setHoverPx] = useState<number | null>(null);
@@ -130,19 +133,19 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 
   const rulerTicks = useMemo(() => {
     const stepMin = zoom >= 11 ? 5 : zoom >= 5 ? 15 : zoom >= 2.2 ? 30 : 60;
-    const totalMins = 24 * 60;
+    const totalMins = dayMs / 60_000;
+    const [y, mo, d] = date.split('-').map(Number);
+    const startTs = data?.dayStartTs ?? new Date(y, mo - 1, d).getTime();
     const ticks: Array<{ pct: number; label: string; isHour: boolean }> = [];
     for (let m = 0; m < totalMins; m += stepMin) {
-      const h = Math.floor(m / 60);
-      const min = m % 60;
       ticks.push({
         pct: (m / totalMins) * 100,
-        label: `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`,
-        isHour: min === 0,
+        label: formatTime(startTs + m * 60_000),
+        isHour: m % 60 === 0,
       });
     }
     return ticks;
-  }, [zoom]);
+  }, [zoom, dayMs, date, data?.dayStartTs]);
 
   const hasUnreviewedAi = useMemo(
     () => Boolean(data?.tags.some((t) => t.isAiUnreviewed)),
@@ -151,8 +154,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
 
   const hoverTs = useMemo(() => {
     if (hoverXRatio === null || !data) return null;
-    return Math.round(data.dayStartTs + hoverXRatio * DAY_MS);
-  }, [hoverXRatio, data]);
+    return Math.round(data.dayStartTs + hoverXRatio * dayMs);
+  }, [hoverXRatio, data, dayMs]);
 
   const hoverSnapshot = useMemo(() => {
     if (hoverTs === null || !data) return null;
@@ -212,8 +215,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
       const a = Math.min(dragStartRatio, dragCurrentRatio);
       const b = Math.max(dragStartRatio, dragCurrentRatio);
       if (b - a > 0.003) {
-        const startTs = Math.round(data.dayStartTs + a * DAY_MS);
-        const endTs = Math.round(data.dayStartTs + b * DAY_MS);
+        const startTs = Math.round(data.dayStartTs + a * dayMs);
+        const endTs = Math.round(data.dayStartTs + b * dayMs);
         onOpenCreateBlock(startTs, endTs);
       }
     }
@@ -221,43 +224,31 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     setDragCurrentRatio(null);
   };
 
-  const renderIntervals = (
-    items: ActivityInterval[],
-    dayStartTs: number,
-    heightClass: string,
-    clickable = false
-  ) => {
+  const renderTagBlocks = (items: ActivityInterval[], dayStartTs: number) => {
     return items.map((it) => {
-      const leftPct = ((it.startTs - dayStartTs) / DAY_MS) * 100;
-      const rawWidthPct = Math.max(((it.endTs - it.startTs) / DAY_MS) * 100, 0);
+      const leftPct = ((it.startTs - dayStartTs) / dayMs) * 100;
+      const rawWidthPct = Math.max(((it.endTs - it.startTs) / dayMs) * 100, 0);
       const color = it.color || '#818cf8';
       const scaledWidthPct = rawWidthPct * zoom;
       const showLabel = scaledWidthPct > 3.2;
-      const useGap = clickable && scaledWidthPct > 0.45;
+      const useGap = scaledWidthPct > 0.45;
 
       return (
         <div
           key={it.id}
           onClick={(e) => {
-            if (!clickable) return;
             e.stopPropagation();
             onOpenEditBlock(it);
           }}
           style={{
             left: `${leftPct}%`,
             width: useGap ? `calc(${rawWidthPct}% - 1px)` : `${rawWidthPct}%`,
-            backgroundColor: clickable ? hexToRgba(color, 0.26) : hexToRgba(color, 0.65),
-            boxShadow: clickable
-              ? `inset 2px 0 0 ${color}, inset 0 0 0 1px ${hexToRgba(color, 0.55)}`
-              : undefined,
+            backgroundColor: hexToRgba(color, 0.26),
+            boxShadow: `inset 2px 0 0 ${color}, inset 0 0 0 1px ${hexToRgba(color, 0.55)}`,
           }}
-          className={`absolute top-1 bottom-1 rounded-[4px] overflow-hidden min-w-0 p-0 transition-opacity ${heightClass} ${
-            clickable
-              ? 'cursor-pointer hover:brightness-125 flex items-center'
-              : 'pointer-events-none'
-          }`}
+          className="absolute top-1 bottom-1 rounded-[4px] overflow-hidden min-w-0 p-0 cursor-pointer hover:brightness-125 flex items-center"
         >
-          {clickable && showLabel && (
+          {showLabel && (
             <div className="flex items-center gap-1.5 px-2 min-w-0 w-full overflow-hidden">
               <span className="text-[11px] font-medium text-zinc-100 truncate">{it.name}</span>
               {it.isAiUnreviewed && (
@@ -272,10 +263,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
     });
   };
 
-  const todayStr = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }, []);
+  const todayStr = formatDateStr(new Date());
 
   return (
     <div className="flex flex-col gap-5 pb-8">
@@ -358,7 +346,15 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
           <button
             onClick={() => {
               const now = Date.now();
-              onOpenCreateBlock(now - 30 * 60_000, now);
+              if (date === todayStr || !data) {
+                onOpenCreateBlock(now - 30 * 60_000, now);
+                return;
+              }
+              // On another day, start from the same clock time of the day being viewed
+              const clock = new Date(data.dayStartTs);
+              clock.setHours(new Date(now).getHours(), new Date(now).getMinutes());
+              const at = Math.max(data.dayStartTs + 30 * 60_000, clock.getTime());
+              onOpenCreateBlock(at - 30 * 60_000, at);
             }}
             className="glass-card glass-card-hover flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-zinc-200"
           >
@@ -433,7 +429,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
             <div className="relative h-6 border-b border-white/[0.06] mb-2">
               {rulerTicks.map((t) => (
                 <div
-                  key={t.label}
+                  key={t.pct}
                   style={{ left: `${t.pct}%` }}
                   className={`absolute top-0 bottom-0 border-l pl-1.5 text-[10px] font-mono ${
                     t.isHour
@@ -460,7 +456,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     onMouseDown={handleTagTrackMouseDown}
                     className="relative h-11 rounded-xl bg-white/[0.025] border border-white/[0.06] cursor-crosshair overflow-hidden"
                   >
-                    {renderIntervals(data.tags, data.dayStartTs, '', true)}
+                    {renderTagBlocks(data.tags, data.dayStartTs)}
                     {dragStartRatio !== null && dragCurrentRatio !== null && (
                       <div
                         style={{
@@ -480,7 +476,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     <span>Active {formatDuration(data.totalActiveSec)}</span>
                   </div>
                   <div className="relative h-6 rounded-lg bg-white/[0.02] border border-white/[0.05] overflow-hidden">
-                    {renderIntervals(data.usage, data.dayStartTs, '')}
+                    <IntervalTrack items={data.usage} dayStartTs={data.dayStartTs} dayMs={dayMs} />
                   </div>
                 </div>
 
@@ -491,7 +487,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     <span>{data.apps.length.toLocaleString()} intervals</span>
                   </div>
                   <div className="relative h-9 rounded-xl bg-white/[0.02] border border-white/[0.05] overflow-hidden">
-                    {renderIntervals(data.apps, data.dayStartTs, '')}
+                    <IntervalTrack items={data.apps} dayStartTs={data.dayStartTs} dayMs={dayMs} />
                   </div>
                 </div>
 
@@ -502,7 +498,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                     <span>{data.documents.length.toLocaleString()} intervals</span>
                   </div>
                   <div className="relative h-7 rounded-lg bg-white/[0.02] border border-white/[0.05] overflow-hidden">
-                    {renderIntervals(data.documents, data.dayStartTs, '')}
+                    <IntervalTrack items={data.documents} dayStartTs={data.dayStartTs} dayMs={dayMs} />
                   </div>
                 </div>
               </div>

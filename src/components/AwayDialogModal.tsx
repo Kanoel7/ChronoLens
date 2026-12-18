@@ -22,7 +22,9 @@ export const AwayDialogModal: React.FC<AwayDialogModalProps> = ({
     return rest?.name ?? activeTags[0]?.name ?? '';
   }, [activeTags]);
 
-  const [tagName, setTagName] = useState(defaultTag);
+  // Until the user types, follow the default: tags may still be loading when the window just opened
+  const [typedTag, setTagName] = useState<string | null>(null);
+  const tagName = typedTag ?? defaultTag;
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
 

@@ -1,11 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   BarChart3,
   Clock,
   Minus,
-  Pause,
-  Play,
   Power,
   Search,
   Settings,
@@ -22,20 +20,23 @@ import type {
   InsightsData,
   TagDefinition,
   TagRule,
-  TrackerStatus,
   UpdateCheckResult,
 } from '../shared/types';
 import { AwayDialogModal } from './components/AwayDialogModal';
-import { BatchAiTagModal } from './components/BatchAiTagModal';
-import { InsightsView } from './components/InsightsView';
-import { SearchView } from './components/SearchView';
-import { SettingsView } from './components/SettingsView';
-import { StatisticsView } from './components/StatisticsView';
 import { TagBlockModal } from './components/TagBlockModal';
-import { TagsView } from './components/TagsView';
 import { TimelineView } from './components/TimelineView';
-import { UpdateModal } from './components/UpdateModal';
+import { TrackerPill } from './components/TrackerPill';
 import { formatDateStr } from './lib/format';
+import { useKeepAlive } from './lib/keepAlive';
+
+// Loaded on first use: most sessions only open the timeline
+const BatchAiTagModal = lazy(() => import('./components/BatchAiTagModal').then((m) => ({ default: m.BatchAiTagModal })));
+const InsightsView = lazy(() => import('./components/InsightsView').then((m) => ({ default: m.InsightsView })));
+const SearchView = lazy(() => import('./components/SearchView').then((m) => ({ default: m.SearchView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const StatisticsView = lazy(() => import('./components/StatisticsView').then((m) => ({ default: m.StatisticsView })));
+const TagsView = lazy(() => import('./components/TagsView').then((m) => ({ default: m.TagsView })));
+const UpdateModal = lazy(() => import('./components/UpdateModal').then((m) => ({ default: m.UpdateModal })));
 
 type NavTab = 'timeline' | 'statistics' | 'insights' | 'search' | 'tags' | 'settings';
 
@@ -52,7 +53,6 @@ export default function App() {
 
   const [tags, setTags] = useState<TagDefinition[]>([]);
   const [rules, setRules] = useState<TagRule[]>([]);
-  const [tracker, setTracker] = useState<TrackerStatus | null>(null);
 
   const [aiRunning, setAiRunning] = useState(false);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
@@ -78,34 +78,40 @@ export default function App() {
     setRules(r);
   }, []);
 
+  // Only the latest request may update the screen: answers can arrive after the user moved on
+  const timelineReq = useRef(0);
+  const shownDate = useRef(date);
+  shownDate.current = date;
   const loadTimeline = useCallback(async (targetDate: string) => {
+    if (targetDate !== shownDate.current) return;
+    const req = ++timelineReq.current;
     setTimelineLoading(true);
     try {
       const data = await window.chronolens.getDayTimeline(targetDate);
-      setTimeline(data);
+      if (req === timelineReq.current) setTimeline(data);
     } finally {
-      setTimelineLoading(false);
+      if (req === timelineReq.current) setTimelineLoading(false);
     }
   }, []);
 
+  const insightsReq = useRef(0);
   const loadInsights = useCallback(async (days: number, src: AnalyticsSource) => {
+    const req = ++insightsReq.current;
     setInsightsLoading(true);
     try {
       const data = await window.chronolens.getInsights(days, src);
-      setInsights(data);
+      if (req === insightsReq.current) setInsights(data);
     } finally {
-      setInsightsLoading(false);
+      if (req === insightsReq.current) setInsightsLoading(false);
     }
   }, []);
 
   useEffect(() => {
     loadTagsAndRules();
-    window.chronolens.getTrackerStatus().then(setTracker);
     window.chronolens.getLastUpdateCheck().then((res) => {
       if (res?.updateAvailable) setUpdateInfo(res);
     });
 
-    const unsubStatus = window.chronolens.onTrackerStatus(setTracker);
     const unsubAway = window.chronolens.onAwayReturn((evt) => setAwayEvent(evt));
     const unsubUpdate = window.chronolens.onUpdateAvailable((res) => {
       if (res.updateAvailable) setUpdateInfo(res);
@@ -114,9 +120,9 @@ export default function App() {
       const now = Date.now();
       setBlockModal({ mode: 'create', startTs: now - 30 * 60_000, endTs: now });
     });
+    window.chronolens.rendererReady();
 
     return () => {
-      unsubStatus();
       unsubAway();
       unsubUpdate();
       unsubQuickTag();
@@ -127,13 +133,21 @@ export default function App() {
     loadTimeline(date);
   }, [date, loadTimeline]);
 
-  // Auto-refresh today's timeline every 15 seconds while viewing Today
+  // Auto-refresh today's timeline every 15 seconds, only while it is actually on screen
   useEffect(() => {
-    const today = formatDateStr(new Date());
-    if (tab !== 'timeline' || date !== today) return;
-    const id = setInterval(() => loadTimeline(date), 15_000);
-    return () => clearInterval(id);
+    if (tab !== 'timeline') return;
+    const refresh = () => {
+      if (!document.hidden && date === formatDateStr(new Date())) loadTimeline(date);
+    };
+    const id = setInterval(refresh, 15_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, [tab, date, loadTimeline]);
+
+  useKeepAlive(blockModal !== null || batchAiOpen);
 
   useEffect(() => {
     if (tab === 'insights') {
@@ -184,13 +198,13 @@ export default function App() {
   return (
     <div className="app-canvas h-screen w-screen flex flex-col overflow-hidden text-zinc-100">
       {/* Frameless Glass Titlebar */}
-      <header className="titlebar-drag h-11 shrink-0 px-4 flex items-center justify-between border-b border-white/[0.06] bg-[#0b0b10]/70 backdrop-blur-xl">
+      <header className="titlebar-drag h-11 shrink-0 px-4 flex items-center justify-between border-b border-white/[0.06] bg-[#0b0b10]/70">
         <div className="flex items-center gap-2.5">
           <div className="w-5 h-5 rounded-md bg-gradient-to-br from-indigo-400 to-sky-400 flex items-center justify-center shadow-sm shadow-indigo-500/30">
             <div className="w-2.5 h-2.5 rounded-full border-2 border-[#0b0b10]" />
           </div>
           <span className="text-xs font-semibold tracking-wide text-zinc-100">ChronoLens</span>
-          <span className="text-[10px] text-zinc-500 font-mono">v1.0.10</span>
+          <span className="text-[10px] text-zinc-500 font-mono">v{__APP_VERSION__}</span>
         </div>
 
         {/* Live Tracker Status Pill + Update Pill */}
@@ -205,38 +219,7 @@ export default function App() {
               Update v{updateInfo.latestVersion}
             </button>
           )}
-          {tracker && (
-            <button
-              onClick={async () => {
-                const next = await window.chronolens.setTrackerPaused(!tracker.paused);
-                setTracker(next);
-              }}
-              title={tracker.paused ? 'Resume tracking' : 'Pause tracking'}
-              className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] text-zinc-300 transition-colors max-w-[300px]"
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  tracker.paused
-                    ? 'bg-amber-400'
-                    : tracker.isAway
-                      ? 'bg-zinc-500'
-                      : 'bg-emerald-400 animate-pulse'
-                }`}
-              />
-              <span className="truncate">
-                {tracker.paused
-                  ? 'Tracking Paused'
-                  : tracker.isAway
-                    ? 'Away'
-                    : tracker.currentApp || 'Tracking Active'}
-              </span>
-              {tracker.paused ? (
-                <Play className="w-3 h-3 text-amber-300 shrink-0" />
-              ) : (
-                <Pause className="w-3 h-3 text-zinc-500 shrink-0" />
-              )}
-            </button>
-          )}
+          <TrackerPill />
         </div>
 
         {/* Window Controls */}
@@ -266,7 +249,7 @@ export default function App() {
       {/* Main Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Minimalist Glass Sidebar */}
-        <aside className="w-48 shrink-0 border-r border-white/[0.06] bg-[#0b0b10]/45 backdrop-blur-xl p-3 flex flex-col justify-between">
+        <aside className="w-48 shrink-0 border-r border-white/[0.06] bg-[#0b0b10]/45 p-3 flex flex-col justify-between">
           <nav className="flex flex-col gap-1">
             {navItems.map((item) => {
               const active = tab === item.id;
@@ -300,7 +283,7 @@ export default function App() {
                 className="flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-100 border border-indigo-400/35 shadow-sm shadow-indigo-500/15 transition-all"
                 title={`Update available: v${updateInfo.latestVersion}`}
               >
-                <span className="w-1.5 h-1.5 rounded-full bg-indigo-300 animate-pulse shrink-0" />
+                <span className="w-1.5 h-1.5 rounded-full bg-indigo-300 shrink-0" />
                 <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
                 <span className="truncate">Update v{updateInfo.latestVersion}</span>
               </button>
@@ -338,6 +321,7 @@ export default function App() {
             />
           )}
 
+          <Suspense fallback={null}>
           {tab === 'statistics' && <StatisticsView />}
 
           {tab === 'insights' && (
@@ -376,12 +360,14 @@ export default function App() {
               }}
             />
           )}
+          </Suspense>
         </main>
       </div>
 
       {/* Tag Block Create / Edit Modal */}
       {blockModal && (
         <TagBlockModal
+          key={`${blockModal.block?.id ?? 'new'}-${blockModal.startTs}`}
           mode={blockModal.mode}
           initialStartTs={blockModal.startTs}
           initialEndTs={blockModal.endTs}
@@ -399,8 +385,8 @@ export default function App() {
               });
             } else {
               await window.chronolens.createTagBlock({
-                startTs: payload.startTs,
-                endTs: payload.endTs,
+                startTs: payload.startTs ?? blockModal.startTs,
+                endTs: payload.endTs ?? blockModal.endTs,
                 tagName: payload.tagName,
                 notes: payload.notes || null,
               });
@@ -415,6 +401,7 @@ export default function App() {
       )}
 
       {/* Batch Multi-Day AI Auto-Tag Modal */}
+      <Suspense fallback={null}>
       {batchAiOpen && (
         <BatchAiTagModal
           onClose={() => setBatchAiOpen(false)}
@@ -431,13 +418,18 @@ export default function App() {
       {updateModalOpen && updateInfo && (
         <UpdateModal updateInfo={updateInfo} onClose={() => setUpdateModalOpen(false)} />
       )}
+      </Suspense>
 
       {/* Away Return Dialog */}
       {awayEvent && (
         <AwayDialogModal
+          key={awayEvent.awayStartTs}
           event={awayEvent}
           tags={tags}
-          onClose={() => setAwayEvent(null)}
+          onClose={() => {
+            setAwayEvent(null);
+            window.chronolens.ackAwayReturn();
+          }}
           onTagAway={async (tagName, notes) => {
             await window.chronolens.createTagBlock({
               startTs: awayEvent.awayStartTs,

@@ -46,6 +46,41 @@ const DEFAULT_MANICTIME_DB = path.join(
   'ManicTimeReports.db'
 );
 
+/** Intervals longer than this are indexed separately (see migration 2). */
+const LONG_INTERVAL_MS = 86_400_000;
+
+/** Time slice read per query by range reports. */
+const SCAN_SLICE_MS = 7 * 86_400_000;
+
+/** How often the growing end_ts of open tracker intervals is persisted while nothing changes. */
+const OPEN_INTERVAL_FLUSH_MS = 10_000;
+
+/** A longer silence than this (sleep, restart) starts a new interval. */
+const TICK_GAP_LIMIT_MS = 15_000;
+
+const SECRET_KEYS = ['openaiOAuthTokens', 'aiApiKey'] as const;
+export type SecretKey = (typeof SECRET_KEYS)[number];
+
+/** Encrypts secrets at rest. Injected by the main process (Windows DPAPI via safeStorage). */
+export interface SecretCodec {
+  encode(plain: string): string;
+  /** Returns null when the stored value cannot be decrypted on this machine / profile. */
+  decode(stored: string): string | null;
+  isEncoded(stored: string): boolean;
+}
+
+/** In-memory state of an interval that is still growing with every tracker tick. */
+interface OpenInterval {
+  id: number;
+  key: string;
+  startTs: number;
+  endTs: number;
+  dirty: boolean;
+}
+
+type OpenTrack = 'usage' | 'app' | 'document';
+type OpenIntervals = Record<OpenTrack, OpenInterval | null>;
+
 const SOFT_PALETTE = [
   '#818cf8', // indigo
   '#38bdf8', // sky
@@ -82,23 +117,60 @@ export function getDayBounds(dateStr: string): { dayStartTs: number; dayEndTs: n
   return { dayStartTs: start, dayEndTs: end };
 }
 
+/**
+ * Returns a lookup of the local day containing a timestamp. Rows arrive in time order, so the
+ * previous day is nearly always a hit and no Date objects are allocated per row.
+ */
+function createDayLookup(): (ts: number) => { key: string; startTs: number; endTs: number } {
+  let cur = { key: '', startTs: 0, endTs: 0 };
+  return (ts) => {
+    if (ts >= cur.startTs && ts < cur.endTs) return cur;
+    const d = new Date(ts);
+    cur = {
+      key: formatLocalDate(ts),
+      startTs: new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(),
+      endTs: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime(),
+    };
+    return cur;
+  };
+}
+
+/** Start of the next local clock hour. Always advances, even in the repeated hour of a DST change. */
+function nextHour(d: Date): number {
+  const next = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1).getTime();
+  return next > d.getTime() ? next : d.getTime() + 3_600_000;
+}
+
+/**
+ * LIKE patterns for a user query. SQLite only folds ASCII case, so for Cyrillic and other scripts
+ * the common casings are matched explicitly.
+ */
+function likePatterns(query: string): { patterns: string[]; escaped: boolean } {
+  const variants = new Set([query]);
+  const lower = query.toLowerCase();
+  if (Array.from(query).some((ch) => ch.charCodeAt(0) > 127)) {
+    variants.add(lower);
+    variants.add(query.toUpperCase());
+    variants.add(lower.charAt(0).toUpperCase() + lower.slice(1));
+    variants.add(lower.replace(/(^|\s)(\S)/g, (_m, sp: string, ch: string) => sp + ch.toUpperCase()));
+  }
+  const patterns = Array.from(variants).map((v) => '%' + v.replace(/[\\%_]/g, '\\$&') + '%');
+  return { patterns, escaped: /[\\%_]/.test(query) };
+}
+
 export class ChronoDatabase {
   private db!: SqliteDb;
   private dataDir: string;
   private dbPath: string;
 
   // Active tracker state for coalescing contiguous ticks
-  private openUsageId: number | null = null;
-  private openUsageState: string | null = null;
-  private openUsageEndTs = 0;
+  private openIntervals: OpenIntervals = { usage: null, app: null, document: null };
+  private lastOpenFlushTs = 0;
+  private uiActive = false;
 
-  private openAppId: number | null = null;
-  private openAppKey: string | null = null;
-  private openAppEndTs = 0;
-
-  private openDocId: number | null = null;
-  private openDocKey: string | null = null;
-  private openDocEndTs = 0;
+  private stmtCache = new Map<string, SqliteStmt>();
+  private settingsCache: Map<string, string> | null = null;
+  private secretCodec: SecretCodec | null = null;
 
   constructor() {
     const boot = loadBootstrapConfig();
@@ -116,7 +188,45 @@ export class ChronoDatabase {
   }
 
   public getRawDb(): SqliteDb {
+    this.flushOpenIntervals();
     return this.db;
+  }
+
+  /** Compiles each distinct SQL string once; must not be used for unbounded dynamic SQL. */
+  private stmt(sql: string): SqliteStmt {
+    let s = this.stmtCache.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      this.stmtCache.set(sql, s);
+    }
+    return s;
+  }
+
+  public transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const res = fn();
+      this.db.exec('COMMIT;');
+      return res;
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  /**
+   * Browsing history benefits from a large page cache; background tracking only touches a few
+   * pages, so the cache is dropped while no window is open.
+   */
+  public setUiActive(active: boolean): void {
+    if (this.uiActive === active) return;
+    this.uiActive = active;
+    this.applyCacheSize();
+  }
+
+  private applyCacheSize(): void {
+    this.db.exec(`PRAGMA cache_size = ${this.uiActive ? -32000 : -2000};`);
+    if (!this.uiActive) this.db.exec('PRAGMA shrink_memory;');
   }
 
   public open(): void {
@@ -126,14 +236,26 @@ export class ChronoDatabase {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
-      PRAGMA cache_size = -32000;
+      PRAGMA journal_size_limit = 8388608;
       PRAGMA temp_store = MEMORY;
       PRAGMA busy_timeout = 5000;
     `);
+    this.applyCacheSize();
+    this.stmtCache.clear();
+    this.settingsCache = null;
     this.runMigrations();
+    this.encryptStoredSecrets();
   }
 
   public close(): void {
+    try {
+      this.flushOpenIntervals();
+    } catch {
+      // ignore
+    }
+    this.resetOpenTrackerIntervals();
+    this.stmtCache.clear();
+    this.settingsCache = null;
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch {
@@ -143,6 +265,8 @@ export class ChronoDatabase {
   }
 
   public moveDataDir(newDir: string): { ok: boolean; error?: string } {
+    const previous = { dataDir: this.dataDir, dbPath: this.dbPath };
+    let closed = false;
     try {
       const resolved = path.resolve(newDir);
       if (resolved.toLowerCase() === path.resolve(this.dataDir).toLowerCase()) {
@@ -152,9 +276,15 @@ export class ChronoDatabase {
       const targetDbPath = path.join(resolved, 'chronolens.db');
       const escapedTarget = targetDbPath.replace(/'/g, "''");
 
+      // Never destroy a database that already lives in the chosen folder: set it aside instead
       if (fs.existsSync(targetDbPath)) {
-        fs.unlinkSync(targetDbPath);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const asidePath = path.join(resolved, `replaced-${stamp}-chronolens.db`);
+        for (const suffix of ['', '-wal', '-shm']) {
+          if (fs.existsSync(targetDbPath + suffix)) fs.renameSync(targetDbPath + suffix, asidePath + suffix);
+        }
       }
+      this.flushOpenIntervals();
       this.db.exec(`VACUUM INTO '${escapedTarget}';`);
 
       // Verify integrity of copied DB
@@ -166,24 +296,30 @@ export class ChronoDatabase {
       }
 
       this.close();
+      closed = true;
       this.dataDir = resolved;
       this.dbPath = targetDbPath;
-      saveBootstrapConfig({ dataDir: resolved });
       this.open();
-      this.resetOpenTrackerIntervals();
+      saveBootstrapConfig({ dataDir: resolved });
       return { ok: true };
     } catch (err) {
+      if (closed) {
+        // Keep tracking into the original database instead of leaving the app without one
+        try {
+          this.db.close();
+        } catch {
+          // already closed
+        }
+        this.dataDir = previous.dataDir;
+        this.dbPath = previous.dbPath;
+        this.open();
+      }
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
   public resetOpenTrackerIntervals(): void {
-    this.openUsageId = null;
-    this.openUsageState = null;
-    this.openAppId = null;
-    this.openAppKey = null;
-    this.openDocId = null;
-    this.openDocKey = null;
+    this.openIntervals = { usage: null, app: null, document: null };
   }
 
   private runMigrations(): void {
@@ -260,6 +396,17 @@ export class ChronoDatabase {
           );
         `,
       },
+      {
+        version: 2,
+        name: 'bounded_overlap_index',
+        // Overlap queries use the start_ts indexes plus this tiny partial index, which makes the
+        // end_ts index (rewritten on every tracker tick) unnecessary.
+        sql: `
+          CREATE INDEX IF NOT EXISTS idx_activities_long ON activities(track, start_ts)
+            WHERE (end_ts - start_ts) > ${LONG_INTERVAL_MS};
+          DROP INDEX IF EXISTS idx_activities_end;
+        `,
+      },
     ];
 
     for (const mig of migrations) {
@@ -281,19 +428,60 @@ export class ChronoDatabase {
 
   // ---- Settings ----
 
+  private settings(): Map<string, string> {
+    if (!this.settingsCache) {
+      this.settingsCache = new Map(
+        this.stmt('SELECT key, value FROM settings')
+          .all()
+          .map((r) => [String(r.key), String(r.value)])
+      );
+    }
+    return this.settingsCache;
+  }
+
   public getSetting(key: string): string | null {
-    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
-    return row ? String(row.value) : null;
+    return this.settings().get(key) ?? null;
   }
 
   public setSetting(key: string, value: string): void {
     this.db
       .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, value);
+    this.settingsCache?.set(key, value);
+  }
+
+  public setSecretCodec(codec: SecretCodec): void {
+    this.secretCodec = codec;
+    this.encryptStoredSecrets();
+  }
+
+  public getSecret(key: SecretKey): string | null {
+    const stored = this.getSetting(key);
+    if (stored === null || !this.secretCodec?.isEncoded(stored)) return stored;
+    return this.secretCodec.decode(stored);
+  }
+
+  public setSecret(key: SecretKey, plain: string): void {
+    this.setSetting(key, this.secretCodec ? this.secretCodec.encode(plain) : plain);
+  }
+
+  /** Upgrades plaintext secrets written by older versions (also after restoring an old backup). */
+  private encryptStoredSecrets(): void {
+    const codec = this.secretCodec;
+    if (!codec) return;
+    for (const key of SECRET_KEYS) {
+      const stored = this.getSetting(key);
+      if (!stored || codec.isEncoded(stored)) continue;
+      // Overwrite freed pages so the plaintext does not linger inside the database file
+      this.db.exec('PRAGMA secure_delete = ON;');
+      this.setSecret(key, stored);
+      this.db.exec('PRAGMA secure_delete = OFF;');
+    }
   }
 
   public deleteSetting(key: string): void {
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+    this.settingsCache?.delete(key);
   }
 
   public getAppSettings(): AppSettings {
@@ -381,7 +569,7 @@ export class ChronoDatabase {
     }
     if (patch.aiApiKey !== undefined) {
       if (patch.aiApiKey.trim()) {
-        this.setSetting('aiApiKey', patch.aiApiKey.trim());
+        this.setSecret('aiApiKey', patch.aiApiKey.trim());
       } else {
         this.deleteSetting('aiApiKey');
       }
@@ -407,19 +595,11 @@ export class ChronoDatabase {
 
   public ensureTag(name: string, color?: string | null, parentId: number | null = null): TagDefinition {
     const trimmed = name.trim();
-    const existing = this.db
-      .prepare('SELECT id, name, color, parent_id, is_archived, created_at FROM tags WHERE LOWER(name) = LOWER(?)')
-      .get(trimmed);
-    if (existing) {
-      return {
-        id: Number(existing.id),
-        name: String(existing.name),
-        color: String(existing.color),
-        parentId: existing.parent_id !== null ? Number(existing.parent_id) : null,
-        isArchived: Boolean(existing.is_archived),
-        createdAt: String(existing.created_at),
-      };
-    }
+    if (!trimmed) throw new Error('Tag name cannot be empty');
+    // Compared in JS because SQLite's LOWER() ignores case for ASCII only
+    const folded = trimmed.toLowerCase();
+    const existing = this.listTags().find((t) => t.name.toLowerCase() === folded);
+    if (existing) return existing;
     const finalColor = color && /^#[0-9a-fA-F]{6}$/.test(color) ? color : hashColor(trimmed);
     const res = this.db
       .prepare('INSERT INTO tags (name, color, parent_id) VALUES (?, ?, ?)')
@@ -438,6 +618,11 @@ export class ChronoDatabase {
     const cur = this.db.prepare('SELECT * FROM tags WHERE id = ?').get(id);
     if (!cur) return null;
     const nextName = patch.name !== undefined ? patch.name.trim() : String(cur.name);
+    if (!nextName) throw new Error('Tag name cannot be empty');
+    const folded = nextName.toLowerCase();
+    if (patch.name !== undefined && this.listTags().some((t) => t.id !== id && t.name.toLowerCase() === folded)) {
+      throw new Error(`A tag named "${nextName}" already exists`);
+    }
     const nextColor = patch.color !== undefined ? patch.color : String(cur.color);
     const nextParent = patch.parentId !== undefined ? patch.parentId : (cur.parent_id !== null ? Number(cur.parent_id) : null);
     const nextArchived = patch.isArchived !== undefined ? (patch.isArchived ? 1 : 0) : Number(cur.is_archived);
@@ -478,6 +663,9 @@ export class ChronoDatabase {
     aiConfidence?: number | null;
     isAiUnreviewed?: boolean;
   }): ActivityInterval {
+    if (!(Math.round(input.endTs) > Math.round(input.startTs))) {
+      throw new Error('A tag block must end after it starts');
+    }
     let tag: TagDefinition;
     if (input.tagId) {
       const existing = this.listTags().find((t) => t.id === input.tagId);
@@ -546,6 +734,7 @@ export class ChronoDatabase {
 
     const startTs = patch.startTs !== undefined ? Math.round(patch.startTs) : Number(row.start_ts);
     const endTs = patch.endTs !== undefined ? Math.round(patch.endTs) : Number(row.end_ts);
+    if (!(endTs > startTs)) throw new Error('A tag block must end after it starts');
     const detail = patch.notes !== undefined ? patch.notes : (row.detail !== null ? String(row.detail) : null);
     const isAiUnreviewed = patch.confirmAi ? 0 : Number(row.is_ai_unreviewed);
 
@@ -663,7 +852,7 @@ export class ChronoDatabase {
 
   public getOrCreateAppColor(processName: string, displayName: string): string {
     const key = (processName || displayName).toLowerCase();
-    const row = this.db.prepare('SELECT color FROM app_colors WHERE key = ?').get(key);
+    const row = this.stmt('SELECT color FROM app_colors WHERE key = ?').get(key);
     if (row) return String(row.color);
     const color = hashColor(displayName || processName);
     this.db
@@ -681,80 +870,96 @@ export class ChronoDatabase {
     isAway: boolean;
   }): void {
     const now = tick.ts;
-    const gapLimitMs = 15_000; // if >15s gap (sleep/restart), start new interval
+    const previous = this.openIntervals;
+    const next: OpenIntervals = { usage: null, app: null, document: null };
+    const inserts: Array<{ track: OpenTrack; row: unknown[] }> = [];
+
+    /** Extends the open interval of a track, or ends it and schedules a new one. */
+    const advance = (track: OpenTrack, key: string, describe: () => unknown[]) => {
+      const cur = previous[track];
+      // now < startTs means the system clock was moved back
+      if (cur && now >= cur.startTs && now - cur.endTs <= TICK_GAP_LIMIT_MS) {
+        // On a switch the outgoing interval also runs up to this tick, leaving no gap or overlap
+        if (now > cur.startTs) {
+          cur.endTs = now;
+          cur.dirty = true;
+        }
+        if (cur.key === key) {
+          next[track] = cur;
+          return;
+        }
+      }
+      inserts.push({ track, row: [track, now, now + 1000, ...describe()] });
+      next[track] = { id: 0, key, startTs: now, endTs: now + 1000, dirty: false };
+    };
 
     // 1. Computer Usage (Active / Away)
     const usageState = tick.isAway ? 'Away' : 'Active';
-    const usageColor = tick.isAway ? '#52525b' : '#22c55e';
-    if (this.openUsageId !== null && this.openUsageState === usageState && now - this.openUsageEndTs <= gapLimitMs) {
-      this.db.prepare('UPDATE activities SET end_ts = ? WHERE id = ?').run(now, this.openUsageId);
-      this.openUsageEndTs = now;
-    } else {
-      const res = this.db
-        .prepare(
-          `INSERT INTO activities (track, start_ts, end_ts, name, color, source) VALUES ('usage', ?, ?, ?, ?, 'tracker')`
-        )
-        .run(now, now + 1000, usageState, usageColor);
-      this.openUsageId = Number(res.lastInsertRowid);
-      this.openUsageState = usageState;
-      this.openUsageEndTs = now + 1000;
+    advance('usage', usageState, () => [usageState, null, null, tick.isAway ? '#52525b' : '#22c55e']);
+
+    // Active app/document intervals are not extended while away
+    if (!tick.isAway) {
+      // 2. Application + Window Title
+      const appName = tick.appName || tick.processName || 'Desktop';
+      advance('app', `${tick.processName}||${appName}||${tick.windowTitle}`, () => [
+        appName,
+        tick.windowTitle || null,
+        tick.processName || null,
+        this.getOrCreateAppColor(tick.processName, appName),
+      ]);
+
+      // 3. Document / Browser URL
+      const url = tick.url;
+      if (url) {
+        advance('document', url, () => {
+          let domain = url;
+          try {
+            domain = new URL(url).hostname.replace(/^www\./, '') || url;
+          } catch {
+            // keep raw
+          }
+          return [domain, url, tick.processName || null, hashColor(domain)];
+        });
+      }
     }
 
-    if (tick.isAway) {
-      // Do not extend active app/document while away
-      this.openAppId = null;
-      this.openAppKey = null;
-      this.openDocId = null;
-      this.openDocKey = null;
+    if (inserts.length === 0 && previous.app === next.app && previous.document === next.document) {
+      // Nothing changed: only end timestamps grow, so persist them in batches instead of every second
+      if (Math.abs(now - this.lastOpenFlushTs) >= OPEN_INTERVAL_FLUSH_MS) this.flushOpenIntervals();
       return;
     }
 
-    // 2. Application + Window Title
-    const appName = tick.appName || tick.processName || 'Desktop';
-    const appKey = `${tick.processName}||${appName}||${tick.windowTitle}`;
-    if (this.openAppId !== null && this.openAppKey === appKey && now - this.openAppEndTs <= gapLimitMs) {
-      this.db.prepare('UPDATE activities SET end_ts = ? WHERE id = ?').run(now, this.openAppId);
-      this.openAppEndTs = now;
-    } else {
-      const color = this.getOrCreateAppColor(tick.processName, appName);
-      const res = this.db
-        .prepare(
+    this.transaction(() => {
+      this.writeOpenIntervals(previous);
+      for (const ins of inserts) {
+        const res = this.stmt(
           `INSERT INTO activities (track, start_ts, end_ts, name, detail, process_name, color, source)
-           VALUES ('app', ?, ?, ?, ?, ?, ?, 'tracker')`
-        )
-        .run(now, now + 1000, appName, tick.windowTitle || null, tick.processName || null, color);
-      this.openAppId = Number(res.lastInsertRowid);
-      this.openAppKey = appKey;
-      this.openAppEndTs = now + 1000;
-    }
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'tracker')`
+        ).run(...ins.row);
+        next[ins.track]!.id = Number(res.lastInsertRowid);
+      }
+    });
+    this.openIntervals = next;
+    this.lastOpenFlushTs = now;
+  }
 
-    // 3. Document / Browser URL
-    if (tick.url) {
-      let domain = tick.url;
-      try {
-        domain = new URL(tick.url).hostname.replace(/^www\./, '');
-      } catch {
-        // keep raw
-      }
-      const docKey = `${domain}||${tick.url}`;
-      if (this.openDocId !== null && this.openDocKey === docKey && now - this.openDocEndTs <= gapLimitMs) {
-        this.db.prepare('UPDATE activities SET end_ts = ? WHERE id = ?').run(now, this.openDocId);
-        this.openDocEndTs = now;
-      } else {
-        const res = this.db
-          .prepare(
-            `INSERT INTO activities (track, start_ts, end_ts, name, detail, process_name, color, source)
-             VALUES ('document', ?, ?, ?, ?, ?, ?, 'tracker')`
-          )
-          .run(now, now + 1000, domain, tick.url, tick.processName || null, hashColor(domain));
-        this.openDocId = Number(res.lastInsertRowid);
-        this.openDocKey = docKey;
-        this.openDocEndTs = now + 1000;
-      }
-    } else {
-      this.openDocId = null;
-      this.openDocKey = null;
+  private writeOpenIntervals(open: OpenIntervals): void {
+    for (const it of [open.usage, open.app, open.document]) {
+      if (!it?.dirty) continue;
+      this.stmt('UPDATE activities SET end_ts = ? WHERE id = ?').run(it.endTs, it.id);
+      it.dirty = false;
     }
+  }
+
+  /**
+   * Persists the current end of the open tracker intervals. Called before anything reads them,
+   * so at most OPEN_INTERVAL_FLUSH_MS of the last interval is lost on a power failure.
+   */
+  public flushOpenIntervals(): void {
+    const { usage, app, document } = this.openIntervals;
+    if (!usage?.dirty && !app?.dirty && !document?.dirty) return;
+    this.transaction(() => this.writeOpenIntervals(this.openIntervals));
+    this.lastOpenFlushTs = usage?.endTs ?? Date.now();
   }
 
   // ---- Day Timeline Query ----
@@ -780,16 +985,50 @@ export class ChronoDatabase {
     };
   }
 
+  /**
+   * Yields rows overlapping [fromTs, toTs) ordered by start time. Rows up to 24h long are found
+   * through a bounded start_ts range scan; the few longer ones come from the idx_activities_long
+   * partial index, so the cost depends on the requested window and not on the total history.
+   * Reading in time slices keeps multi-year reports from materializing every row at once, and is
+   * faster than both a single .all() and row-by-row .iterate().
+   */
+  private *overlapping(
+    columns: string,
+    track: TimelineTrack | null,
+    fromTs: number,
+    toTs: number,
+    extra = ''
+  ): Generator<Record<string, unknown>, void, undefined> {
+    this.flushOpenIntervals();
+    const trackCond = track ? 'track = ? AND ' : '';
+    const trackParam = track ? [track] : [];
+    const tail = extra ? ` AND ${extra}` : '';
+    const scanFrom = fromTs - LONG_INTERVAL_MS;
+
+    yield* this.stmt(
+      `SELECT ${columns} FROM activities INDEXED BY idx_activities_long
+       WHERE ${trackCond}(end_ts - start_ts) > ${LONG_INTERVAL_MS} AND start_ts < ? AND end_ts > ?${tail}
+       ORDER BY start_ts ASC`
+    ).all(...trackParam, scanFrom, fromTs);
+
+    const slice = this.stmt(
+      `SELECT ${columns} FROM activities
+       WHERE ${trackCond}start_ts >= ? AND start_ts < ? AND end_ts > ?${tail}
+       ORDER BY start_ts ASC`
+    );
+    for (let at = scanFrom; at < toTs; at += SCAN_SLICE_MS) {
+      yield* slice.all(...trackParam, at, Math.min(toTs, at + SCAN_SLICE_MS), fromTs);
+    }
+  }
+
   public getDayTimeline(dateStr: string): DayTimelineData {
     const { dayStartTs, dayEndTs } = getDayBounds(dateStr);
-    const rows = this.db
-      .prepare(
-        `SELECT id, track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, ai_confidence, is_ai_unreviewed
-         FROM activities
-         WHERE start_ts < ? AND end_ts > ?
-         ORDER BY start_ts ASC`
-      )
-      .all(dayEndTs, dayStartTs);
+    const rows = this.overlapping(
+      'id, track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, ai_confidence, is_ai_unreviewed',
+      null,
+      dayStartTs,
+      dayEndTs
+    );
 
     const usage: ActivityInterval[] = [];
     const apps: ActivityInterval[] = [];
@@ -891,14 +1130,13 @@ export class ChronoDatabase {
 
     // 1. Primary track intervals (either 'tag' or 'app') for Hourly Average Profile + Distribution + Deep Work
     const primaryTrack = source === 'app' ? 'app' : 'tag';
-    const tagRows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts, name, color, tag_id, is_ai_unreviewed
-         FROM activities
-         WHERE track = ? AND start_ts < ? AND end_ts > ?
-         ORDER BY start_ts ASC`
-      )
-      .all(primaryTrack, toTs, fromTs);
+    const tagRows = this.overlapping(
+      'start_ts, end_ts, name, color, tag_id, is_ai_unreviewed',
+      primaryTrack,
+      fromTs,
+      toTs
+    );
+    const dayOf = createDayLookup();
 
     // Track per-hour tag minutes and active days
     const hourlyTagSec: Array<Map<string, { color: string; sec: number }>> = Array.from({ length: 24 }, () => new Map());
@@ -918,7 +1156,7 @@ export class ChronoDatabase {
       const color = r.color ? String(r.color) : hashColor(name);
       const tagId = r.tag_id !== null ? Number(r.tag_id) : null;
       const totalSec = (e - s) / 1000;
-      const dStr = formatLocalDate(s);
+      const dStr = dayOf(s).key;
       daysWithTags.add(dStr);
 
       // Tag distribution
@@ -952,8 +1190,7 @@ export class ChronoDatabase {
       while (cursor < e) {
         const d = new Date(cursor);
         const h = d.getHours();
-        const nextHourTs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h + 1, 0, 0, 0).getTime();
-        const sliceEnd = Math.min(e, nextHourTs);
+        const sliceEnd = Math.min(e, nextHour(d));
         const sliceSec = (sliceEnd - cursor) / 1000;
         const map = hourlyTagSec[h];
         const prev = map.get(name);
@@ -963,14 +1200,7 @@ export class ChronoDatabase {
     }
 
     // 2. Usage intervals for active hours per day & per hour
-    const usageRows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts, name
-         FROM activities
-         WHERE track = 'usage' AND LOWER(name) = 'active' AND start_ts < ? AND end_ts > ?
-         ORDER BY start_ts ASC`
-      )
-      .all(toTs, fromTs);
+    const usageRows = this.overlapping('start_ts, end_ts', 'usage', fromTs, toTs, "LOWER(name) = 'active'");
 
     const dailyActiveSec = new Map<string, number>();
     const activeDays = new Set<string>();
@@ -983,10 +1213,9 @@ export class ChronoDatabase {
       while (cursor < e) {
         const d = new Date(cursor);
         const h = d.getHours();
-        const dStr = formatLocalDate(cursor);
+        const dStr = dayOf(cursor).key;
         activeDays.add(dStr);
-        const nextHourTs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h + 1, 0, 0, 0).getTime();
-        const sliceEnd = Math.min(e, nextHourTs);
+        const sliceEnd = Math.min(e, nextHour(d));
         const sliceSec = (sliceEnd - cursor) / 1000;
         hourlyActiveSec[h] += sliceSec;
         dailyActiveSec.set(dStr, (dailyActiveSec.get(dStr) || 0) + sliceSec);
@@ -995,14 +1224,7 @@ export class ChronoDatabase {
     }
 
     // 3. App intervals for top apps & context switching rate
-    const appRows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts, name, process_name, color
-         FROM activities
-         WHERE track = 'app' AND start_ts < ? AND end_ts > ?
-         ORDER BY start_ts ASC`
-      )
-      .all(toTs, fromTs);
+    const appRows = this.overlapping('start_ts, end_ts, name, process_name, color', 'app', fromTs, toTs);
 
     const appTotals = new Map<string, DaySummaryApp>();
     const dailySwitches = new Map<string, number>();
@@ -1014,7 +1236,7 @@ export class ChronoDatabase {
       const sec = (e - s) / 1000;
       if (sec <= 0) continue;
       const name = String(r.name);
-      const dStr = formatLocalDate(s);
+      const dStr = dayOf(s).key;
 
       if (sec >= 3) {
         if (prevDay === dStr && prevApp && prevApp !== name) {
@@ -1140,7 +1362,7 @@ export class ChronoDatabase {
 
   // ---- Search ----
 
-  public searchActivities(q: SearchQuery): SearchResult {
+  private searchWhere(q: SearchQuery): { conditions: string[]; params: unknown[] } {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
@@ -1150,8 +1372,8 @@ export class ChronoDatabase {
     }
     if (q.fromDate) {
       const { dayStartTs } = getDayBounds(q.fromDate);
-      conditions.push('end_ts > ?');
-      params.push(dayStartTs);
+      conditions.push(`end_ts > ? AND (start_ts >= ? OR (end_ts - start_ts) > ${LONG_INTERVAL_MS})`);
+      params.push(dayStartTs, dayStartTs - LONG_INTERVAL_MS);
     }
     if (q.toDate) {
       const { dayEndTs } = getDayBounds(q.toDate);
@@ -1163,11 +1385,42 @@ export class ChronoDatabase {
       params.push(q.tagId);
     }
     if (q.query && q.query.trim()) {
-      const like = `%${q.query.trim()}%`;
-      conditions.push('(name LIKE ? OR detail LIKE ? OR process_name LIKE ?)');
-      params.push(like, like, like);
+      const ors: string[] = [];
+      const { patterns, escaped } = likePatterns(q.query.trim());
+      const esc = escaped ? " ESCAPE '\\'" : '';
+      for (const like of patterns) {
+        ors.push(`name LIKE ?${esc} OR detail LIKE ?${esc} OR process_name LIKE ?${esc}`);
+        params.push(like, like, like);
+      }
+      conditions.push(`(${ors.join(' OR ')})`);
     }
+    return { conditions, params };
+  }
 
+  /** Every match for an export, newest first, read in pages so memory use stays flat. */
+  public *searchPages(q: SearchQuery, pageSize = 5000): Generator<ActivityInterval[]> {
+    this.flushOpenIntervals();
+    const { conditions, params } = this.searchWhere(q);
+    const where = ['start_ts <= ? AND (start_ts < ? OR id < ?)', ...conditions].join(' AND ');
+    const sql = `SELECT id, track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, ai_confidence, is_ai_unreviewed
+       FROM activities WHERE ${where}
+       ORDER BY start_ts DESC, id DESC LIMIT ?`;
+    let lastTs = Number.MAX_SAFE_INTEGER;
+    let lastId = Number.MAX_SAFE_INTEGER;
+    while (true) {
+      const rows = this.db.prepare(sql).all(lastTs, lastTs, lastId, ...params, pageSize);
+      if (rows.length === 0) return;
+      const last = rows[rows.length - 1];
+      lastTs = Number(last.start_ts);
+      lastId = Number(last.id);
+      yield rows.map((r) => this.mapActivityRow(r));
+      if (rows.length < pageSize) return;
+    }
+  }
+
+  public searchActivities(q: SearchQuery): SearchResult {
+    this.flushOpenIntervals();
+    const { conditions, params } = this.searchWhere(q);
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const agg = this.db
       .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(end_ts - start_ts), 0) AS dur_ms FROM activities ${where}`)
@@ -1269,14 +1522,10 @@ export class ChronoDatabase {
     }
 
     const statsTrack = q.source === 'app' ? 'app' : 'tag';
-    const rows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts, name, color
-         FROM activities
-         WHERE track = ? AND start_ts < ? AND end_ts > ?
-         ORDER BY start_ts ASC`
-      )
-      .all(statsTrack, toTs, fromTs);
+    const rows = this.overlapping('start_ts, end_ts, name, color', statsTrack, fromTs, toTs);
+    const dayOf = createDayLookup();
+    let bucketDay = '';
+    let bucketIdx: number | undefined;
 
     const tagMap = new Map<string, { color: string; totalSec: number; valuesSec: Float64Array }>();
     let totalTaggedSec = 0;
@@ -1297,14 +1546,15 @@ export class ChronoDatabase {
       // Split across midnight boundaries so multi-day intervals land in the right bucket
       let cursor = s;
       while (cursor < e) {
-        const d = new Date(cursor);
-        const nextDayTs = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime();
-        const sliceEnd = Math.min(e, nextDayTs);
+        const day = dayOf(cursor);
+        const sliceEnd = Math.min(e, day.endTs);
         const sec = (sliceEnd - cursor) / 1000;
-        const bKey = bucketKeyForDate(d);
-        const idx = bucketIndex.get(bKey);
-        if (idx !== undefined) {
-          entry.valuesSec[idx] += sec;
+        if (day.key !== bucketDay) {
+          bucketDay = day.key;
+          bucketIdx = bucketIndex.get(bucketKeyForDate(new Date(cursor)));
+        }
+        if (bucketIdx !== undefined) {
+          entry.valuesSec[bucketIdx] += sec;
           entry.totalSec += sec;
           totalTaggedSec += sec;
         }
@@ -1344,9 +1594,9 @@ export class ChronoDatabase {
       .all(limit);
 
     const grouped = new Map<string, { apps: Set<string>; titles: Set<string> }>();
-    const appStmt = this.db.prepare(
+    const appStmt = this.stmt(
       `SELECT name, detail FROM activities
-       WHERE track = 'app' AND start_ts < ? AND end_ts > ?
+       WHERE track = 'app' AND start_ts >= ? AND start_ts < ? AND end_ts > ?
        ORDER BY (end_ts - start_ts) DESC LIMIT 6`
     );
 
@@ -1356,7 +1606,7 @@ export class ChronoDatabase {
         grouped.set(tagName, { apps: new Set(), titles: new Set() });
       }
       const g = grouped.get(tagName)!;
-      const appRows = appStmt.all(Number(tb.end_ts), Number(tb.start_ts));
+      const appRows = appStmt.all(Number(tb.start_ts) - LONG_INTERVAL_MS, Number(tb.end_ts), Number(tb.start_ts));
       for (const a of appRows) {
         if (g.apps.size < 6) g.apps.add(String(a.name));
         if (a.detail && g.titles.size < 6) {
@@ -1387,7 +1637,7 @@ export class ChronoDatabase {
     const granularity: 'day' | 'week' | 'month' | 'quarter' =
       spanDays <= 14 ? 'day' : spanDays <= 105 ? 'week' : spanDays <= 460 ? 'month' : 'quarter';
 
-    const getBucketKey = (ts: number): string => {
+    const computeBucketKey = (ts: number): string => {
       const d = new Date(ts);
       if (granularity === 'day') return formatLocalDate(ts);
       if (granularity === 'week') {
@@ -1401,6 +1651,18 @@ export class ChronoDatabase {
       }
       const q = Math.floor(d.getMonth() / 3) + 1;
       return `${d.getFullYear()}-Q${q}`;
+    };
+
+    const dayOf = createDayLookup();
+    let keyDay = '';
+    let dayBucketKey = '';
+    const getBucketKey = (ts: number): string => {
+      const day = dayOf(ts).key;
+      if (day !== keyDay) {
+        keyDay = day;
+        dayBucketKey = computeBucketKey(ts);
+      }
+      return dayBucketKey;
     };
 
     interface BucketAgg {
@@ -1425,12 +1687,7 @@ export class ChronoDatabase {
     let totalActiveSec = 0;
 
     // 1. Usage (Active)
-    const usageRows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts FROM activities
-         WHERE track = 'usage' AND LOWER(name) = 'active' AND start_ts < ? AND end_ts > ?`
-      )
-      .all(toTs, fromTs);
+    const usageRows = this.overlapping('start_ts, end_ts', 'usage', fromTs, toTs, "LOWER(name) = 'active'");
     for (const r of usageRows) {
       const s = Math.max(Number(r.start_ts), fromTs);
       const e = Math.min(Number(r.end_ts), toTs);
@@ -1441,12 +1698,7 @@ export class ChronoDatabase {
     }
 
     // 2. Tags
-    const tagRows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts, name FROM activities
-         WHERE track = 'tag' AND start_ts < ? AND end_ts > ?`
-      )
-      .all(toTs, fromTs);
+    const tagRows = this.overlapping('start_ts, end_ts, name', 'tag', fromTs, toTs);
     for (const r of tagRows) {
       const s = Math.max(Number(r.start_ts), fromTs);
       const e = Math.min(Number(r.end_ts), toTs);
@@ -1459,12 +1711,13 @@ export class ChronoDatabase {
     }
 
     // 3. Apps & Meaningful Window Titles (filtered to intervals >= 15s to keep noise out)
-    const appRows = this.db
-      .prepare(
-        `SELECT start_ts, end_ts, name, detail FROM activities
-         WHERE track = 'app' AND start_ts < ? AND end_ts > ? AND (end_ts - start_ts) >= 15000`
-      )
-      .all(toTs, fromTs);
+    const appRows = this.overlapping(
+      'start_ts, end_ts, name, detail',
+      'app',
+      fromTs,
+      toTs,
+      '(end_ts - start_ts) >= 15000'
+    );
     for (const r of appRows) {
       const s = Math.max(Number(r.start_ts), fromTs);
       const e = Math.min(Number(r.end_ts), toTs);

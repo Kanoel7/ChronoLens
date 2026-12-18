@@ -1,8 +1,12 @@
 import { app, shell } from 'electron';
 import { exec, execFile } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { Readable, Transform } from 'stream';
+import { pipeline } from 'stream/promises';
+import type { ReadableStream } from 'stream/web';
 import { promisify } from 'util';
 import { UpdateCheckResult, UpdateProgressEvent } from '../../shared/types';
 import { BackupService } from './backupService';
@@ -124,13 +128,18 @@ export function discoverBuildTools(): {
 
 export class UpdateService {
   private timer: NodeJS.Timeout | null = null;
+  private startupTimer: NodeJS.Timeout | null = null;
+  private applying = false;
+  /** SHA-256 GitHub computed for the installer of the last checked release. */
+  private installerSha256: string | null = null;
   private lastResult: UpdateCheckResult | null = null;
 
   constructor(
     private appRoot: string,
     private backupService: BackupService,
     private onUpdateAvailable?: (res: UpdateCheckResult) => void,
-    private onBeforeBuild?: () => void
+    private onBeforeBuild?: () => void,
+    private onApplyFailed?: () => void
   ) {}
 
   public getCurrentVersion(): string {
@@ -149,7 +158,7 @@ export class UpdateService {
   public startScheduler(): void {
     this.stopScheduler();
     // Initial check 3s after launch, then every 6 hours
-    setTimeout(() => {
+    this.startupTimer = setTimeout(() => {
       this.checkForUpdates().catch(() => {});
     }, 3_000);
     this.timer = setInterval(() => {
@@ -158,6 +167,10 @@ export class UpdateService {
   }
 
   public stopScheduler(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -182,6 +195,7 @@ export class UpdateService {
           Accept: 'application/vnd.github+json',
           'User-Agent': `ChronoLens/${currentVersion}`,
         },
+        signal: AbortSignal.timeout(20_000),
       });
 
       if (resp.status === 404) {
@@ -212,12 +226,13 @@ export class UpdateService {
         body?: string;
         html_url?: string;
         published_at?: string;
-        assets?: Array<{ name?: string; browser_download_url?: string }>;
+        assets?: Array<{ name?: string; browser_download_url?: string; digest?: string | null }>;
       };
 
       const latestVersion = (json.tag_name || '').replace(/^v/i, '') || currentVersion;
       const updateAvailable = isNewerVersion(latestVersion, currentVersion);
       const exeAsset = (json.assets || []).find((a) => a.name && a.name.toLowerCase().endsWith('.exe'));
+      this.installerSha256 = exeAsset?.digest?.match(/^sha256:([0-9a-f]{64})$/i)?.[1].toLowerCase() ?? null;
 
       const res: UpdateCheckResult = {
         ok: true,
@@ -278,6 +293,13 @@ export class UpdateService {
     }
 
     onProgress?.({ stage: 'download', message: `Downloading ChronoLens v${latest.latestVersion}...`, percent: 30 });
+    if (!latest.installerUrl.startsWith(`https://github.com/${GITHUB_REPO}/releases/download/`)) {
+      throw new Error('Refusing to download an installer from an unexpected location');
+    }
+    const expectedSha256 = this.installerSha256;
+    if (!expectedSha256) {
+      throw new Error('GitHub did not provide a checksum for this installer. Please download it from the release page.');
+    }
     const resp = await fetch(latest.installerUrl, {
       headers: { 'User-Agent': `ChronoLens/${latest.currentVersion}` },
     });
@@ -286,38 +308,38 @@ export class UpdateService {
     }
 
     const totalBytes = Number(resp.headers.get('content-length') || 0);
-    const targetExe = path.join(os.tmpdir(), `ChronoLens-Setup-${latest.latestVersion || 'latest'}.exe`);
-    if (fs.existsSync(targetExe)) {
-      try {
-        fs.unlinkSync(targetExe);
-      } catch {
-        // ignore
-      }
-    }
-    const out = fs.createWriteStream(targetExe);
-    const reader = resp.body.getReader();
+    // A fresh private directory, so nothing else can pre-place or swap the file
+    const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chronolens-update-'));
+    const targetExe = path.join(targetDir, 'ChronoLens-Setup.exe');
+    const hash = crypto.createHash('sha256');
     let downloaded = 0;
+    let lastPct = -1;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        out.write(Buffer.from(value));
-        downloaded += value.byteLength;
-        if (totalBytes > 0) {
-          const pct = Math.min(95, 30 + Math.round((downloaded / totalBytes) * 65));
-          onProgress?.({
-            stage: 'download',
-            message: `Downloading installer (${Math.round(downloaded / 1048576)} / ${Math.round(totalBytes / 1048576)} MB)...`,
-            percent: pct,
-          });
-        }
-      }
+    // pipeline() applies backpressure, so the installer is never buffered in memory
+    await pipeline(
+      Readable.fromWeb(resp.body as ReadableStream<Uint8Array>),
+      new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          hash.update(chunk);
+          downloaded += chunk.length;
+          const pct = totalBytes > 0 ? Math.min(95, 30 + Math.round((downloaded / totalBytes) * 65)) : 30;
+          if (pct !== lastPct) {
+            lastPct = pct;
+            onProgress?.({
+              stage: 'download',
+              message: `Downloading installer (${Math.round(downloaded / 1048576)} / ${Math.round(totalBytes / 1048576)} MB)...`,
+              percent: pct,
+            });
+          }
+          cb(null, chunk);
+        },
+      }),
+      fs.createWriteStream(targetExe)
+    );
+    if (hash.digest('hex') !== expectedSha256) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      throw new Error('Downloaded installer failed SHA-256 verification. Nothing was installed.');
     }
-    await new Promise<void>((resolve, reject) => {
-      out.end(() => resolve());
-      out.on('error', reject);
-    });
 
     this.onBeforeBuild?.();
     onProgress?.({ stage: 'relaunch', message: 'Launching installer...', percent: 100 });
@@ -334,14 +356,28 @@ export class UpdateService {
   public async applyUpdate(
     onProgress?: (p: UpdateProgressEvent) => void
   ): Promise<{ ok: boolean; error?: string }> {
-    const latest = this.lastResult || (await this.checkForUpdates());
+    if (this.applying) return { ok: false, error: 'An update is already in progress.' };
+    this.applying = true;
+    try {
+      const res = await this.runUpdate(onProgress);
+      if (!res.ok) this.onApplyFailed?.();
+      return res;
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  private async runUpdate(
+    onProgress?: (p: UpdateProgressEvent) => void
+  ): Promise<{ ok: boolean; error?: string }> {
+    const latest = this.lastResult?.ok ? this.lastResult : await this.checkForUpdates();
     const tools = discoverBuildTools();
     const canGit = !app.isPackaged && fs.existsSync(path.join(this.appRoot, '.git')) && Boolean(tools.gitExe && tools.npmCmd);
 
     try {
       // 1. Always take a verified safety backup before updating
       onProgress?.({ stage: 'backup', message: 'Creating verified pre-update database backup...', percent: 15 });
-      const b = this.backupService.createBackup('auto');
+      const b = await this.backupService.createBackup('auto');
       if (!b.ok) {
         throw new Error(`Pre-update backup failed: ${b.error}`);
       }

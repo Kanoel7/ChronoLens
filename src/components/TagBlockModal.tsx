@@ -12,8 +12,9 @@ interface TagBlockModalProps {
   onClose: () => void;
   onSave: (payload: {
     id?: number;
-    startTs: number;
-    endTs: number;
+    /** Undefined in edit mode when the user did not change the time. */
+    startTs?: number;
+    endTs?: number;
     tagName: string;
     notes: string;
     confirmAi?: boolean;
@@ -43,30 +44,43 @@ export const TagBlockModal: React.FC<TagBlockModalProps> = ({
   onSave,
   onDelete,
 }) => {
-  const [tagName, setTagName] = useState(block?.name ?? (tags[0]?.name || 'Vibe Coding'));
+  // Until the user types, follow the default: tags may still be loading when the window just opened
+  const [typedTag, setTagName] = useState<string | null>(block?.name ?? null);
+  const tagName = typedTag ?? (tags.find((t) => !t.isArchived)?.name || 'Vibe Coding');
   const [notes, setNotes] = useState(block?.detail ?? '');
-  const [startStr, setStartStr] = useState(toTimeInput(block?.startTs ?? initialStartTs));
-  const [endStr, setEndStr] = useState(toTimeInput(block?.endTs ?? initialEndTs));
+  const origStartTs = block?.startTs ?? initialStartTs;
+  const origEndTs = block?.endTs ?? initialEndTs;
+  const [startStr, setStartStr] = useState(toTimeInput(origStartTs));
+  const [endStr, setEndStr] = useState(toTimeInput(origEndTs));
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tagName.trim()) return;
     setSaving(true);
+    setError(null);
     try {
-      const base = block?.startTs ?? initialStartTs;
-      const startTs = applyTimeInput(base, startStr);
-      let endTs = applyTimeInput(base, endStr);
-      if (endTs <= startTs) endTs = startTs + 5 * 60_000;
+      // Each end keeps its own date, so blocks crossing midnight survive. Untouched times are left
+      // exactly as stored: the timeline shows blocks clipped to the day and inputs drop seconds.
+      const startChanged = startStr !== toTimeInput(origStartTs);
+      const endChanged = endStr !== toTimeInput(origEndTs);
+      const startTs = startChanged ? applyTimeInput(origStartTs, startStr) : origStartTs;
+      // The end of a clipped block is midnight of the next day: "23:00" means the shown day
+      let endTs = endChanged ? applyTimeInput(origEndTs - 1, endStr) : origEndTs;
+      const endAdjusted = endTs <= startTs;
+      if (endAdjusted) endTs = startTs + 5 * 60_000;
       await onSave({
         id: block?.id,
-        startTs,
-        endTs,
+        startTs: !block || startChanged ? startTs : undefined,
+        endTs: !block || endChanged || endAdjusted ? endTs : undefined,
         tagName: tagName.trim(),
         notes: notes.trim(),
         confirmAi: true,
       });
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']*': (Error: )?/, '') : String(err));
     } finally {
       setSaving(false);
     }
@@ -155,6 +169,10 @@ export const TagBlockModal: React.FC<TagBlockModalProps> = ({
               className="w-full px-3 py-2 rounded-xl bg-white/[0.04] border border-white/[0.09] text-sm text-zinc-100 outline-none focus:border-indigo-400/60 resize-none"
             />
           </div>
+
+          {error && (
+            <div className="text-xs text-rose-200 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">{error}</div>
+          )}
 
           <div className="flex items-center justify-between pt-1">
             {mode === 'edit' && block && onDelete ? (

@@ -17,6 +17,8 @@ export const TagsView: React.FC<TagsViewProps> = ({ tags, rules, onRefresh }) =>
   const [newName, setNewName] = useState('');
   const [newColor, setNewColor] = useState(PRESET_COLORS[0]);
 
+  const [error, setError] = useState<string | null>(null);
+
   // Inline tag editing state
   const [editingTagId, setEditingTagId] = useState<number | null>(null);
   const [editTagName, setEditTagName] = useState('');
@@ -47,10 +49,16 @@ export const TagsView: React.FC<TagsViewProps> = ({ tags, rules, onRefresh }) =>
 
   const saveEditTag = async () => {
     if (!editingTagId || !editTagName.trim()) return;
-    await window.chronolens.updateTag(editingTagId, {
-      name: editTagName.trim(),
-      color: editTagColor,
-    });
+    setError(null);
+    try {
+      await window.chronolens.updateTag(editingTagId, {
+        name: editTagName.trim(),
+        color: editTagColor,
+      });
+    } catch {
+      setError(`A tag named "${editTagName.trim()}" already exists.`);
+      return;
+    }
     setEditingTagId(null);
     await onRefresh();
   };
@@ -125,6 +133,10 @@ export const TagsView: React.FC<TagsViewProps> = ({ tags, rules, onRefresh }) =>
           Rename, recolor, or organize your semantic categories and auto-tagging rules
         </p>
       </div>
+
+      {error && (
+        <div className="text-xs text-rose-200 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">{error}</div>
+      )}
 
       {/* Create Tag */}
       <form onSubmit={handleCreateTag} className="glass-panel rounded-2xl p-4 flex flex-wrap items-center gap-3">

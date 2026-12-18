@@ -41,6 +41,7 @@
   - **Average Day Profile by Hour** — stacked proportional bars showing your typical hourly rhythm with the dominant activity on top.
   - **AI Period Recap** — token-efficient chronological narrative of any week, month, or year in your chosen language.
 - **Read-Only ManicTime Importer**: safely migrates existing `ManicTimeReports.db` history incrementally without modifying it.
+- **Light in the Background**: the window is unloaded while ChronoLens sits in the tray, so only the tracker and a small host process keep running.
 - **Local-First & Resilient**: SQLite (WAL + versioned migrations), custom database drive/folder migration, automated weekly hot backups (`VACUUM INTO` + `PRAGMA integrity_check`), and built-in GitHub Releases auto-updater.
 
 ---
@@ -69,6 +70,7 @@ npm run dist
 ## Privacy & Data
 
 - **100% Local-First**: all tracking data lives in a single SQLite file on your machine (default `%LOCALAPPDATA%\ChronoLens\chronolens.db`, movable to any drive in **Settings**).
+- **Encrypted Credentials**: ChatGPT tokens and API keys are stored encrypted with Windows DPAPI.
 - **AI is Opt-In**: nothing leaves your PC unless you connect an AI account and trigger Auto-Tag or Period Recap (which only sends compressed activity summaries).
 
 ---
