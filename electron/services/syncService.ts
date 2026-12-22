@@ -3,12 +3,14 @@ import http from 'http';
 import os from 'os';
 import { shell } from 'electron';
 import type {
+  DeviceArchiveBundle,
   DeviceDayBundle,
+  DeviceSyncManifest,
   SyncResult,
   SyncStatus,
   TagsRulesBundle,
 } from '../../shared/types';
-import { ChronoDatabase } from '../db/database';
+import { ChronoDatabase, formatLocalDate } from '../db/database';
 
 const GOOGLE_OAUTH_PORT = 43825;
 const GOOGLE_REDIRECT_URI = `http://127.0.0.1:${GOOGLE_OAUTH_PORT}/oauth/google`;
@@ -20,6 +22,8 @@ const DRIVE_UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid email';
 const DRIVE_FOLDER_NAME = 'ChronoLens';
 const TAGS_RULES_FILENAME = 'tags-rules.json';
+const RECENT_DAY_WINDOW = 30;
+const SYNC_CONCURRENCY = 4;
 
 // Built-in ChronoLens public OAuth Client ID + stateless Cloudflare Worker token exchange
 // (GOOGLE_CLIENT_SECRET never exists in source code or binaries; stores zero user data).
@@ -36,13 +40,31 @@ interface StoredGoogleTokens {
   authMode?: 'builtin-proxy' | 'custom-byok';
 }
 
+interface DriveFileEntry {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+  size?: string;
+}
+
 function base64Url(buf: Buffer): string {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function safeDeviceId(deviceId: string): string {
+  return deviceId.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
 function dayBundleFilename(deviceId: string, date: string): string {
-  const safeId = deviceId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `day-${safeId}-${date}.json`;
+  return `day-${safeDeviceId(deviceId)}-${date}.json`;
+}
+
+function archiveBundleFilename(deviceId: string, year: string): string {
+  return `archive-${safeDeviceId(deviceId)}-${year}.json`;
+}
+
+function manifestFilename(deviceId: string): string {
+  return `manifest-${safeDeviceId(deviceId)}.json`;
 }
 
 function parseDayBundleFilename(filename: string): { deviceId: string; date: string } | null {
@@ -51,9 +73,69 @@ function parseDayBundleFilename(filename: string): { deviceId: string; date: str
   return { deviceId: m[1], date: m[2] };
 }
 
+function parseArchiveBundleFilename(filename: string): { deviceId: string; year: string } | null {
+  const m = filename.match(/^archive-([a-zA-Z0-9_-]+)-(\d{4})\.json$/);
+  if (!m) return null;
+  return { deviceId: m[1], year: m[2] };
+}
+
+function parseManifestFilename(filename: string): { deviceId: string } | null {
+  const m = filename.match(/^manifest-([a-zA-Z0-9_-]+)\.json$/);
+  if (!m) return null;
+  return { deviceId: m[1] };
+}
+
+function fingerprintPayload(payload: unknown): string {
+  return crypto.createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 3
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.ok || (res.status < 500 && res.status !== 429 && res.status !== 408)) {
+        return res;
+      }
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (i < attempts - 1) {
+      await sleep(350 * Math.pow(2, i));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+}
+
 export class SyncService {
   private autoSyncTimer: NodeJS.Timeout | null = null;
+  private startupSyncTimer: NodeJS.Timeout | null = null;
   private activeOAuthServer: http.Server | null = null;
+  private syncInFlight: Promise<SyncResult> | null = null;
   private onDataSynced?: () => void;
 
   constructor(private chronoDb: ChronoDatabase, onDataSynced?: () => void) {
@@ -64,6 +146,13 @@ export class SyncService {
   }
 
   public start(): void {
+    // Quick initial sync shortly after launch so fresh Android/PC data appears automatically
+    this.startupSyncTimer = setTimeout(() => {
+      if (this.loadGoogleTokens()) {
+        void this.syncGoogleDrive().catch(() => {});
+      }
+    }, 8_000);
+
     // Periodic Google Drive sync every 15 minutes when connected
     this.autoSyncTimer = setInterval(() => {
       if (this.loadGoogleTokens()) {
@@ -73,6 +162,10 @@ export class SyncService {
   }
 
   public stop(): void {
+    if (this.startupSyncTimer) {
+      clearTimeout(this.startupSyncTimer);
+      this.startupSyncTimer = null;
+    }
     if (this.autoSyncTimer) {
       clearInterval(this.autoSyncTimer);
       this.autoSyncTimer = null;
@@ -113,11 +206,28 @@ export class SyncService {
     return (this.chronoDb.getSecret('googleDriveClientSecret') || '').trim();
   }
 
+  private loadImportedFileVersions(): Record<string, string> {
+    const raw = this.chronoDb.getSetting('driveImportedFileVersions');
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw) as Record<string, string>;
+    } catch {
+      return {};
+    }
+  }
+
+  private saveImportedFileVersions(map: Record<string, string>): void {
+    this.chronoDb.setSetting('driveImportedFileVersions', JSON.stringify(map));
+  }
+
   public getStatus(): SyncStatus {
     const pcName = this.getPcName();
     const clientId = this.chronoDb.getSetting('googleDriveClientId') || '';
     const hasSecret = Boolean(this.getGoogleClientSecret());
     const tokens = this.loadGoogleTokens();
+    const inferredMode: 'builtin-proxy' | 'custom-byok' | null = tokens?.accessToken
+      ? tokens.authMode ?? (clientId.trim() ? 'custom-byok' : 'builtin-proxy')
+      : null;
 
     return {
       pcDeviceId: 'pc-local',
@@ -126,6 +236,7 @@ export class SyncService {
       googleDriveEmail: tokens?.email ?? null,
       googleDriveClientId: clientId,
       googleDriveHasSecret: hasSecret,
+      googleDriveAuthMode: inferredMode,
       lastSyncAt: this.chronoDb.getSetting('lastDeviceSyncAt'),
       devices: this.chronoDb.listDevices(),
     };
@@ -174,6 +285,8 @@ export class SyncService {
       } else if (!customClientId) {
         this.chronoDb.deleteSetting('googleDriveClientSecret');
       }
+    } else if (!customClientId) {
+      this.chronoDb.deleteSetting('googleDriveClientSecret');
     }
 
     const useCustom = Boolean(customClientId);
@@ -320,6 +433,8 @@ export class SyncService {
       // optional
     }
 
+    // Reset imported cache on fresh login so all files in the newly connected Drive folder are imported
+    this.chronoDb.deleteSetting('driveImportedFileVersions');
     this.saveGoogleTokens({
       accessToken: tokenJson.access_token,
       refreshToken: tokenJson.refresh_token,
@@ -332,6 +447,7 @@ export class SyncService {
 
   public disconnectGoogleDrive(): SyncStatus {
     this.saveGoogleTokens(null);
+    this.chronoDb.deleteSetting('driveImportedFileVersions');
     return this.getStatus();
   }
 
@@ -346,7 +462,7 @@ export class SyncService {
 
     let res: Response;
     if (useProxy) {
-      res = await fetch(BUILTIN_OAUTH_PROXY_URL, {
+      res = await fetchWithRetry(BUILTIN_OAUTH_PROXY_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -364,7 +480,7 @@ export class SyncService {
       if (clientSecret) {
         refreshParams.set('client_secret', clientSecret);
       }
-      res = await fetch(GOOGLE_TOKEN_URL, {
+      res = await fetchWithRetry(GOOGLE_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: refreshParams.toString(),
@@ -381,18 +497,28 @@ export class SyncService {
     return parsed.access_token;
   }
 
-  private async ensureDriveFolder(token: string): Promise<string> {
+  /**
+   * Finds ALL non-trashed `ChronoLens` folders ordered oldest-first so the canonical folder
+   * is deterministic across devices, and any historical duplicate folders are still read cleanly.
+   */
+  private async ensureDriveFolders(
+    token: string
+  ): Promise<{ primaryId: string; allFolderIds: string[] }> {
     const q = encodeURIComponent(
       `name='${DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
     );
-    const res = await fetch(`${DRIVE_FILES_URL}?q=${q}&fields=files(id,name)&spaces=drive`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await fetchWithRetry(
+      `${DRIVE_FILES_URL}?q=${q}&orderBy=createdTime+asc&fields=files(id,name,createdTime)&spaces=drive&pageSize=20`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
     if (!res.ok) throw new Error(`Drive folder query failed (${res.status})`);
     const data = (await res.json()) as { files?: Array<{ id: string }> };
-    if (data.files && data.files.length > 0) return data.files[0].id;
+    if (data.files && data.files.length > 0) {
+      const ids = data.files.map((f) => f.id);
+      return { primaryId: ids[0], allFolderIds: ids };
+    }
 
-    const createRes = await fetch(DRIVE_FILES_URL, {
+    const createRes = await fetchWithRetry(DRIVE_FILES_URL, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -402,7 +528,48 @@ export class SyncService {
     });
     if (!createRes.ok) throw new Error(`Drive folder creation failed (${createRes.status})`);
     const created = (await createRes.json()) as { id: string };
-    return created.id;
+    return { primaryId: created.id, allFolderIds: [created.id] };
+  }
+
+  /** Lists EVERY file in the folder(s) following all `nextPageToken` pages. */
+  private async listAllFolderFiles(
+    token: string,
+    folderIds: string[]
+  ): Promise<DriveFileEntry[]> {
+    const byName = new Map<string, DriveFileEntry>();
+    for (const folderId of folderIds) {
+      let pageToken: string | undefined;
+      do {
+        const q = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
+        const url =
+          `${DRIVE_FILES_URL}?q=${q}&fields=nextPageToken,files(id,name,modifiedTime,size)&pageSize=1000` +
+          (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+        const res = await fetchWithRetry(url, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) throw new Error(`Drive list failed (${res.status})`);
+        const data = (await res.json()) as {
+          files?: DriveFileEntry[];
+          nextPageToken?: string;
+        };
+        for (const f of data.files ?? []) {
+          const prev = byName.get(f.name);
+          if (!prev || (f.modifiedTime || '') > (prev.modifiedTime || '')) {
+            byName.set(f.name, f);
+          }
+        }
+        pageToken = data.nextPageToken;
+      } while (pageToken);
+    }
+    return Array.from(byName.values());
+  }
+
+  private async downloadDriveJson<T>(token: string, fileId: string): Promise<T> {
+    const res = await fetchWithRetry(`${DRIVE_FILES_URL}/${fileId}?alt=media`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error(`Drive download failed (${res.status})`);
+    return (await res.json()) as T;
   }
 
   private async uploadDriveJson(
@@ -414,12 +581,15 @@ export class SyncService {
   ): Promise<void> {
     const jsonStr = JSON.stringify(payload);
     if (existingId) {
-      const res = await fetch(`${DRIVE_UPLOAD_URL}/${existingId}?uploadType=media`, {
+      const res = await fetchWithRetry(`${DRIVE_UPLOAD_URL}/${existingId}?uploadType=media`, {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: jsonStr,
       });
-      if (!res.ok) throw new Error(`Drive update ${filename} failed (${res.status})`);
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(`Drive update ${filename} failed (${res.status}): ${body.slice(0, 120)}`);
+      }
       return;
     }
     const boundary = 'chronolens_pc_boundary_82a1';
@@ -432,7 +602,7 @@ export class SyncService {
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${jsonStr}\r\n` +
       `--${boundary}--`;
-    const res = await fetch(`${DRIVE_UPLOAD_URL}?uploadType=multipart`, {
+    const res = await fetchWithRetry(`${DRIVE_UPLOAD_URL}?uploadType=multipart`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -440,35 +610,44 @@ export class SyncService {
       },
       body,
     });
-    if (!res.ok) throw new Error(`Drive create ${filename} failed (${res.status})`);
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`Drive create ${filename} failed (${res.status}): ${errBody.slice(0, 120)}`);
+    }
   }
 
-  public async syncGoogleDrive(): Promise<SyncResult> {
+  public syncGoogleDrive(): Promise<SyncResult> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = this.runSyncGoogleDriveInternal().finally(() => {
+      this.syncInFlight = null;
+    });
+    return this.syncInFlight;
+  }
+
+  private async runSyncGoogleDriveInternal(): Promise<SyncResult> {
     const nowIso = new Date().toISOString();
     try {
       const token = await this.getValidGoogleAccessToken();
-      const folderId = await this.ensureDriveFolder(token);
-      const q = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
-      const listRes = await fetch(
-        `${DRIVE_FILES_URL}?q=${q}&fields=files(id,name,modifiedTime)&pageSize=400`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!listRes.ok) throw new Error(`Drive list failed (${listRes.status})`);
-      const listJson = (await listRes.json()) as {
-        files?: Array<{ id: string; name: string }>;
-      };
-      const files = listJson.files ?? [];
+      const { primaryId: folderId, allFolderIds } = await this.ensureDriveFolders(token);
+      const files = await this.listAllFolderFiles(token, allFolderIds);
       const byName = new Map(files.map((f) => [f.name, f]));
 
-      // 1. Merge remote tags & rules, then upload updated snapshot
+      let uploadedDays = 0;
+      let uploadedArchives = 0;
+      let downloadedDays = 0;
+      let downloadedArchives = 0;
+      let skippedFiles = 0;
+      let failedFiles = 0;
+      let importedIntervals = 0;
+
+      // 1. Merge remote tags, rules & AI corrections, then upload merged snapshot
       const remoteTagsFile = byName.get(TAGS_RULES_FILENAME);
       if (remoteTagsFile) {
-        const r = await fetch(`${DRIVE_FILES_URL}/${remoteTagsFile.id}?alt=media`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (r.ok) {
-          const parsed = (await r.json()) as TagsRulesBundle;
+        try {
+          const parsed = await this.downloadDriveJson<TagsRulesBundle>(token, remoteTagsFile.id);
           if (parsed?.version === 1) this.chronoDb.importTagsRulesBundle(parsed);
+        } catch {
+          failedFiles++;
         }
       }
       await this.uploadDriveJson(
@@ -479,40 +658,249 @@ export class SyncService {
         this.chronoDb.exportTagsRulesBundle()
       );
 
-      // 2. Upload PC day bundles (last 30 days)
-      const localBundles = this.chronoDb.exportLocalDayBundles(30, this.getPcName());
-      let uploadedDays = 0;
+      // 2. Load our previous upload manifest so unchanged historical days/years are skipped!
+      const pcManifestName = manifestFilename('pc-local');
+      const existingManifestFile = byName.get(pcManifestName);
+      let prevManifest: DeviceSyncManifest | null = null;
+      if (existingManifestFile) {
+        try {
+          const parsed = await this.downloadDriveJson<DeviceSyncManifest>(
+            token,
+            existingManifestFile.id
+          );
+          if (parsed?.version === 2 && parsed.files) prevManifest = parsed;
+        } catch {
+          // treat as fresh manifest
+        }
+      }
+
+      const now = new Date();
+      const cutoffDate = formatLocalDate(
+        new Date(now.getFullYear(), now.getMonth(), now.getDate() - (RECENT_DAY_WINDOW - 1)).getTime()
+      );
+      const nextManifest: DeviceSyncManifest = {
+        version: 2,
+        deviceId: 'pc-local',
+        deviceName: this.getPcName(),
+        platform: 'windows',
+        updatedAt: nowIso,
+        recentCutoffDate: cutoffDate,
+        files: {},
+      };
+
+      // 3. Upload recent PC daily bundles NEWEST FIRST (today first!) with incremental skip + retry
+      const localBundles = this.chronoDb.exportLocalDayBundles(RECENT_DAY_WINDOW, this.getPcName());
+      const dayUploadTasks: Array<{
+        fname: string;
+        hash: string;
+        count: number;
+        bundle: DeviceDayBundle;
+      }> = [];
+
       for (const b of localBundles) {
         const fname = dayBundleFilename('pc-local', b.date);
-        await this.uploadDriveJson(token, folderId, fname, byName.get(fname)?.id, b);
-        uploadedDays++;
+        const hash = fingerprintPayload(b.activities);
+        const unchanged =
+          Boolean(byName.get(fname)) && prevManifest?.files?.[fname]?.hash === hash;
+        if (unchanged) {
+          nextManifest.files[fname] = prevManifest!.files[fname];
+          skippedFiles++;
+        } else {
+          dayUploadTasks.push({ fname, hash, count: b.activities.length, bundle: b });
+        }
       }
 
-      // 3. Download all non-PC (Android/mobile) day bundles
-      let downloadedDays = 0;
-      let importedIntervals = 0;
-      const remoteDevices = new Set<string>();
-      for (const f of files) {
-        const parsed = parseDayBundleFilename(f.name);
-        if (!parsed || parsed.deviceId === 'pc-local') continue;
-        const r = await fetch(`${DRIVE_FILES_URL}/${f.id}?alt=media`, {
-          headers: { Authorization: `Bearer ${token}` },
+      await runWithConcurrency(dayUploadTasks, SYNC_CONCURRENCY, async (task) => {
+        try {
+          await this.uploadDriveJson(
+            token,
+            folderId,
+            task.fname,
+            byName.get(task.fname)?.id,
+            task.bundle
+          );
+          nextManifest.files[task.fname] = {
+            hash: task.hash,
+            count: task.count,
+            updatedAt: nowIso,
+          };
+          uploadedDays++;
+        } catch {
+          failedFiles++;
+        }
+      });
+
+      // 4. Upload ALL older PC history (>30 days) as compact yearly archives (2026, 2025, 2024, 2023...)
+      const localArchives = this.chronoDb.exportLocalYearlyArchives(cutoffDate, this.getPcName());
+      const archiveUploadTasks: Array<{
+        fname: string;
+        hash: string;
+        count: number;
+        archive: DeviceArchiveBundle;
+      }> = [];
+
+      for (const arch of localArchives) {
+        const fname = archiveBundleFilename('pc-local', arch.year);
+        const hash = fingerprintPayload({
+          fromDate: arch.fromDate,
+          toDate: arch.toDate,
+          rows: arch.rows,
         });
-        if (!r.ok) continue;
-        const bundle = (await r.json()) as DeviceDayBundle;
-        if (bundle?.version !== 1) continue;
-        remoteDevices.add(bundle.deviceId);
-        importedIntervals += this.chronoDb.importDeviceDayBundle(bundle);
-        downloadedDays++;
+        const unchanged =
+          Boolean(byName.get(fname)) && prevManifest?.files?.[fname]?.hash === hash;
+        if (unchanged) {
+          nextManifest.files[fname] = prevManifest!.files[fname];
+          skippedFiles++;
+        } else {
+          archiveUploadTasks.push({ fname, hash, count: arch.rows.length, archive: arch });
+        }
       }
 
+      await runWithConcurrency(archiveUploadTasks, SYNC_CONCURRENCY, async (task) => {
+        try {
+          await this.uploadDriveJson(
+            token,
+            folderId,
+            task.fname,
+            byName.get(task.fname)?.id,
+            task.archive
+          );
+          nextManifest.files[task.fname] = {
+            hash: task.hash,
+            count: task.count,
+            updatedAt: nowIso,
+          };
+          uploadedArchives++;
+        } catch {
+          failedFiles++;
+        }
+      });
+
+      // Persist updated PC manifest if anything uploaded or no manifest existed yet
+      if (uploadedDays > 0 || uploadedArchives > 0 || !existingManifestFile) {
+        try {
+          await this.uploadDriveJson(
+            token,
+            folderId,
+            pcManifestName,
+            existingManifestFile?.id,
+            nextManifest
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+
+      // 5. Inspect remote manifests so stale daily files already folded into archives are skipped
+      const remoteCutoffs = new Map<string, string>();
+      for (const f of files) {
+        const mParsed = parseManifestFilename(f.name);
+        if (!mParsed || mParsed.deviceId === 'pc-local') continue;
+        try {
+          const m = await this.downloadDriveJson<DeviceSyncManifest>(token, f.id);
+          if (m?.version === 2 && m.recentCutoffDate) {
+            remoteCutoffs.set(mParsed.deviceId, m.recentCutoffDate);
+          }
+        } catch {
+          // optional
+        }
+      }
+
+      // 6. Download ALL remote (Android/mobile) day bundles (NEWEST FIRST) & yearly archives!
+      const importedVersions = this.loadImportedFileVersions();
+      const remoteDevices = new Set<string>();
+      const deviceHasLocalRows = new Map<string, boolean>();
+      const ensureDeviceHasRows = (devId: string): boolean => {
+        if (!deviceHasLocalRows.has(devId)) {
+          deviceHasLocalRows.set(devId, this.chronoDb.hasActivitiesForDevice(devId));
+        }
+        return deviceHasLocalRows.get(devId)!;
+      };
+
+      const remoteDayFiles: Array<{ file: DriveFileEntry; deviceId: string; date: string }> = [];
+      const remoteArchiveFiles: Array<{ file: DriveFileEntry; deviceId: string; year: string }> = [];
+
+      for (const f of files) {
+        const dayParsed = parseDayBundleFilename(f.name);
+        if (dayParsed && dayParsed.deviceId !== 'pc-local') {
+          remoteDevices.add(dayParsed.deviceId);
+          const rCutoff = remoteCutoffs.get(dayParsed.deviceId);
+          if (rCutoff && dayParsed.date < rCutoff) {
+            const hasArchiveForYear = files.some(
+              (af) => af.name === archiveBundleFilename(dayParsed.deviceId, dayParsed.date.slice(0, 4))
+            );
+            if (hasArchiveForYear) continue;
+          }
+          remoteDayFiles.push({ file: f, ...dayParsed });
+          continue;
+        }
+        const archParsed = parseArchiveBundleFilename(f.name);
+        if (archParsed && archParsed.deviceId !== 'pc-local') {
+          remoteDevices.add(archParsed.deviceId);
+          remoteArchiveFiles.push({ file: f, ...archParsed });
+        }
+      }
+
+      // Sort newest days first & newest archives first
+      remoteDayFiles.sort((a, b) => b.date.localeCompare(a.date));
+      remoteArchiveFiles.sort((a, b) => b.year.localeCompare(a.year));
+
+      // Import remote day bundles first (newest -> oldest)
+      await runWithConcurrency(remoteDayFiles, SYNC_CONCURRENCY, async ({ file, deviceId }) => {
+        const versionKey = `${file.modifiedTime || ''}:${file.size || ''}`;
+        if (
+          importedVersions[file.name] === versionKey &&
+          ensureDeviceHasRows(deviceId)
+        ) {
+          skippedFiles++;
+          return;
+        }
+        try {
+          const bundle = await this.downloadDriveJson<DeviceDayBundle>(token, file.id);
+          if (bundle?.version !== 1) return;
+          importedIntervals += this.chronoDb.importDeviceDayBundle(bundle);
+          importedVersions[file.name] = versionKey;
+          deviceHasLocalRows.set(deviceId, true);
+          downloadedDays++;
+        } catch {
+          failedFiles++;
+        }
+      });
+
+      // Import remote yearly archives
+      await runWithConcurrency(remoteArchiveFiles, SYNC_CONCURRENCY, async ({ file, deviceId }) => {
+        const versionKey = `${file.modifiedTime || ''}:${file.size || ''}`;
+        if (
+          importedVersions[file.name] === versionKey &&
+          ensureDeviceHasRows(deviceId)
+        ) {
+          skippedFiles++;
+          return;
+        }
+        try {
+          const archive = await this.downloadDriveJson<DeviceArchiveBundle>(token, file.id);
+          if (archive?.version !== 2 || archive.kind !== 'archive') return;
+          importedIntervals += this.chronoDb.importDeviceArchiveBundle(archive);
+          importedVersions[file.name] = versionKey;
+          deviceHasLocalRows.set(deviceId, true);
+          downloadedArchives++;
+        } catch {
+          failedFiles++;
+        }
+      });
+
+      this.saveImportedFileVersions(importedVersions);
       this.chronoDb.setSetting('lastDeviceSyncAt', nowIso);
       this.onDataSynced?.();
 
       return {
         ok: true,
         uploadedDays,
+        uploadedArchives,
         downloadedDays,
+        downloadedArchives,
+        skippedFiles,
+        failedFiles,
         importedIntervals,
         devicesFound: remoteDevices.size + 1,
         syncedAt: nowIso,
@@ -521,7 +909,11 @@ export class SyncService {
       return {
         ok: false,
         uploadedDays: 0,
+        uploadedArchives: 0,
         downloadedDays: 0,
+        downloadedArchives: 0,
+        skippedFiles: 0,
+        failedFiles: 0,
         importedIntervals: 0,
         devicesFound: 1,
         syncedAt: nowIso,

@@ -31,6 +31,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 }) => {
   const [selectedHour, setSelectedHour] = useState<number | null>(null);
 
+  const effectiveSource = data?.effectiveSource ?? source;
+  const showingAppsFallback = source === 'tag' && effectiveSource === 'app';
+
   const activeSlot: HourlyProfileSlot | null =
     data && selectedHour !== null ? data.hourlyProfile[selectedHour] : null;
 
@@ -116,7 +119,12 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 <span>Deep Work / Day</span>
                 <Flame className="w-3.5 h-3.5 text-emerald-400" />
               </div>
-              <div className="text-2xl font-semibold text-emerald-300">{data.avgDeepWorkHours}h</div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-semibold text-emerald-300">{data.avgDeepWorkHours}h</span>
+                {typeof data.avgDeepWorkPct === 'number' && (
+                  <span className="text-xs font-mono text-emerald-300/80">{data.avgDeepWorkPct}%</span>
+                )}
+              </div>
               <div className="text-[11px] text-zinc-500">Focused blocks ≥ 25 min</div>
             </div>
 
@@ -154,7 +162,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   Average Day Profile by Hour
                 </h2>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  Which {source === 'app' ? 'applications' : 'tags'} dominate each hour of your typical day — largest always on top
+                  {showingAppsFallback
+                    ? 'No tags for this device/period yet — automatically showing Applications (largest always on top)'
+                    : `Which ${effectiveSource === 'app' ? 'applications' : 'tags'} dominate each hour of your typical day — largest always on top`}
                 </p>
               </div>
               {activeSlot && (
@@ -341,7 +351,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
             {/* Tag / App Distribution */}
             <div className="glass-panel rounded-2xl p-5 flex flex-col gap-3">
               <h3 className="text-sm font-medium text-zinc-200">
-                {source === 'app' ? 'Applications Share' : 'Tag Share'}
+                {effectiveSource === 'app' ? 'Applications Share' : 'Tag Share'}
               </h3>
               {data.tagDistribution.length === 0 ? (
                 <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">

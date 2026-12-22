@@ -72,6 +72,7 @@ export default function App() {
   const [batchAiOpen, setBatchAiOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
 
   const loadTagsAndRules = useCallback(async () => {
     const [t, r] = await Promise.all([
@@ -124,18 +125,23 @@ export default function App() {
       const now = Date.now();
       setBlockModal({ mode: 'create', startTs: now - 30 * 60_000, endTs: now });
     });
+    const unsubSync = window.chronolens.onSyncUpdated(() => {
+      setSyncVersion((v) => v + 1);
+      void loadTagsAndRules();
+    });
     window.chronolens.rendererReady();
 
     return () => {
       unsubAway();
       unsubUpdate();
       unsubQuickTag();
+      unsubSync();
     };
   }, [loadTagsAndRules]);
 
   useEffect(() => {
     loadTimeline(date);
-  }, [date, loadTimeline]);
+  }, [date, loadTimeline, syncVersion]);
 
   // Auto-refresh today's timeline every 15 seconds, only while it is actually on screen
   useEffect(() => {
@@ -157,7 +163,7 @@ export default function App() {
     if (tab === 'insights') {
       loadInsights(insightsRange, insightsSource);
     }
-  }, [tab, insightsRange, insightsSource, loadInsights]);
+  }, [tab, insightsRange, insightsSource, loadInsights, syncVersion]);
 
   const handleRunAiAutoTag = async () => {
     setAiRunning(true);
@@ -331,6 +337,7 @@ export default function App() {
             <TimelineView
               date={date}
               onChangeDate={setDate}
+              deviceFilter={deviceFilter}
               data={timeline}
               tags={tags}
               loading={timelineLoading}
@@ -348,7 +355,9 @@ export default function App() {
           )}
 
           <Suspense fallback={null}>
-          {tab === 'statistics' && <StatisticsView deviceFilter={deviceFilter} />}
+          {tab === 'statistics' && (
+            <StatisticsView deviceFilter={deviceFilter} syncVersion={syncVersion} />
+          )}
 
           {tab === 'insights' && (
             <InsightsView

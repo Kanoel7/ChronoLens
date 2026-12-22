@@ -98,7 +98,10 @@ function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
   return d;
 }
 
-export const StatisticsView: React.FC<{ deviceFilter?: DeviceFilter }> = ({ deviceFilter = 'all' }) => {
+export const StatisticsView: React.FC<{ deviceFilter?: DeviceFilter; syncVersion?: number }> = ({
+  deviceFilter = 'all',
+  syncVersion = 0,
+}) => {
   const initial = useMemo(() => computePresetRange('this-month'), []);
   const [preset, setPreset] = useState<PresetId>('this-month');
   const [fromDate, setFromDate] = useState(initial.fromDate);
@@ -143,7 +146,10 @@ export const StatisticsView: React.FC<{ deviceFilter?: DeviceFilter }> = ({ devi
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fromDate, toDate, groupBy, source, deviceFilter]);
+  }, [fromDate, toDate, groupBy, source, deviceFilter, syncVersion]);
+
+  const effectiveSource = data?.effectiveSource ?? source;
+  const showingAppsFallback = source === 'tag' && effectiveSource === 'app';
 
   const applyPreset = (id: PresetId) => {
     const r = computePresetRange(id);
@@ -250,10 +256,12 @@ export const StatisticsView: React.FC<{ deviceFilter?: DeviceFilter }> = ({ devi
         <div>
           <h1 className="text-lg font-semibold text-zinc-100 tracking-tight flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-indigo-400" />
-            {source === 'app' ? 'Application Statistics' : 'Tag Statistics'}
+            {effectiveSource === 'app' ? 'Application Statistics' : 'Tag Statistics'}
           </h1>
           <p className="text-xs text-zinc-500 mt-0.5">
-            Compare {source === 'app' ? 'applications' : 'tags'} over any time window — grouped by day, week, or month
+            {showingAppsFallback
+              ? 'No tag blocks for this device/period yet — automatically showing Applications'
+              : `Compare ${effectiveSource === 'app' ? 'applications' : 'tags'} over any time window — grouped by day, week, or month`}
           </p>
         </div>
 
@@ -649,7 +657,7 @@ export const StatisticsView: React.FC<{ deviceFilter?: DeviceFilter }> = ({ devi
         <div className="glass-panel rounded-2xl p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium text-zinc-300">
-              {source === 'app' ? 'Applications' : 'Tags'} ({data?.series.length ?? 0})
+              {effectiveSource === 'app' ? 'Applications' : 'Tags'} ({data?.series.length ?? 0})
             </span>
             <div className="flex items-center gap-1.5 text-[11px]">
               <button

@@ -12,13 +12,14 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { ActivityInterval, DayTimelineData, TagDefinition } from '../../shared/types';
+import type { ActivityInterval, DayTimelineData, DeviceFilter, TagDefinition } from '../../shared/types';
 import { formatDateStr, formatDuration, formatPrettyDate, formatTime, hexToRgba, shiftDateStr } from '../lib/format';
 import { IntervalTrack } from './IntervalTrack';
 
 interface TimelineViewProps {
   date: string;
   onChangeDate: (next: string) => void;
+  deviceFilter?: DeviceFilter;
   data: DayTimelineData | null;
   tags: TagDefinition[];
   loading: boolean;
@@ -37,6 +38,7 @@ const HOUR_MS = 60 * 60 * 1000;
 export const TimelineView: React.FC<TimelineViewProps> = ({
   date,
   onChangeDate,
+  deviceFilter = 'pc',
   data,
   loading,
   aiRunning,
@@ -472,7 +474,13 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                 {/* Track 2: Active / Away */}
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 flex items-center justify-between">
-                    <span>Computer Usage</span>
+                    <span>
+                      {deviceFilter === 'android'
+                        ? 'Mobile Usage'
+                        : deviceFilter === 'all'
+                          ? 'Combined Usage (PC + Mobile)'
+                          : 'Computer Usage'}
+                    </span>
                     <span>Active {formatDuration(data.totalActiveSec)}</span>
                   </div>
                   <div className="relative h-6 rounded-lg bg-white/[0.02] border border-white/[0.05] overflow-hidden">

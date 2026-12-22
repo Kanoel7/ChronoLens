@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -78,26 +79,40 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
     setClientId(val);
   };
 
-  const handleConnectDrive = async () => {
+  const formatSyncMessage = (prefix: string, res: SyncResult): string => {
+    const parts = [
+      `uploaded ${res.uploadedDays}d${res.uploadedArchives ? ` + ${res.uploadedArchives}y archive` : ''}`,
+      `downloaded ${res.downloadedDays}d${res.downloadedArchives ? ` + ${res.downloadedArchives}y archive` : ''}`,
+      `${res.importedIntervals} intervals`,
+    ];
+    if (res.skippedFiles) parts.push(`${res.skippedFiles} unchanged skipped`);
+    if (res.failedFiles) parts.push(`${res.failedFiles} file warnings`);
+    return `${prefix} — ${parts.join(', ')}.`;
+  };
+
+  const handleConnectDrive = async (forceBuiltin = false) => {
     setBusy(true);
     setMsg(null);
     try {
-      const res = await window.chronolens.connectGoogleDrive(
-        clientId.trim(),
-        clientSecret.trim() ? clientSecret : undefined
-      );
+      const targetClientId = forceBuiltin ? '' : clientId.trim();
+      const targetSecret = forceBuiltin ? '' : clientSecret.trim() ? clientSecret : undefined;
+      if (forceBuiltin) {
+        setClientId('');
+        setClientSecret('');
+      }
+      const res = await window.chronolens.connectGoogleDrive(targetClientId, targetSecret);
       if (res.ok && res.status) {
         setStatus(res.status);
         setClientSecret('');
         setMsg({
           ok: true,
-          text: `Connected Google Drive (${res.status.googleDriveEmail || 'OK'}). Running first sync...`,
+          text: `Connected Google Drive (${res.status.googleDriveEmail || 'OK'}). Syncing full history...`,
         });
         const syncRes = await window.chronolens.runGoogleDriveSync();
         if (syncRes.ok) {
           setMsg({
             ok: true,
-            text: `Synced with Google Drive — uploaded ${syncRes.uploadedDays}d, downloaded ${syncRes.downloadedDays}d (${syncRes.importedIntervals} intervals).`,
+            text: formatSyncMessage('Synced with Google Drive', syncRes),
           });
           await load();
           await onDataChanged();
@@ -120,7 +135,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
       if (res.ok) {
         setMsg({
           ok: true,
-          text: `Drive Sync OK — uploaded ${res.uploadedDays}d, downloaded ${res.downloadedDays}d (${res.importedIntervals} intervals).`,
+          text: formatSyncMessage('Drive Sync OK', res),
         });
         await load();
         await onDataChanged();
@@ -215,7 +230,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
           ) : (
             <button
               disabled={busy}
-              onClick={handleConnectDrive}
+              onClick={() => void handleConnectDrive(false)}
               className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold text-white disabled:opacity-40 transition-colors shrink-0"
             >
               <Cloud className="w-3.5 h-3.5" />
@@ -223,6 +238,27 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
             </button>
           )}
         </div>
+
+        {/* Warn clearly if connected via a legacy/custom BYOK key so PC & Android never end up in separate drive.file folders */}
+        {status.googleDriveConnected && status.googleDriveAuthMode === 'custom-byok' && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-[11px] text-amber-200 bg-amber-500/10 border border-amber-400/30 rounded-lg px-3 py-2.5">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+              <span>
+                Connected via custom OAuth key (
+                <span className="font-mono">...{status.googleDriveClientId.slice(-14)}</span>).
+                Make sure Android uses the same mode — or switch both devices to built-in 1-click ChronoLens Sign-In.
+              </span>
+            </div>
+            <button
+              disabled={busy}
+              onClick={() => void handleConnectDrive(true)}
+              className="px-3 py-1.5 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 text-amber-100 font-semibold shrink-0 disabled:opacity-50"
+            >
+              Switch to Built-in Sign-In
+            </button>
+          </div>
+        )}
 
         <div className="flex items-center gap-2 text-[11px] text-zinc-400 bg-white/[0.03] border border-white/[0.06] rounded-lg px-3 py-2">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />

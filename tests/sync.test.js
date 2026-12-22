@@ -204,3 +204,161 @@ test('re-tagging an AI block promotes source to manual, records ai_correction, a
   const exported = db.exportTagsRulesBundle();
   assert.equal(exported.corrections.length, 1);
 });
+
+test('exports recent PC bundles newest-first with coalescing and full multi-year historical archives without overlap', () => {
+  const now = new Date();
+  const today = formatLocalDate(now.getTime());
+  const yesterday = formatLocalDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime());
+  const cutoffDate = formatLocalDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29).getTime());
+  const { dayStartTs: todayStart } = getDayBounds(today);
+  const { dayStartTs: yestStart } = getDayBounds(yesterday);
+  const { dayStartTs: cutoffTs } = getDayBounds(cutoffDate);
+
+  // Seed today + yesterday + historical days across 2 years prior
+  const rawDb = db.getRawDb();
+  const insert = rawDb.prepare(
+    `INSERT INTO activities (device_id, track, start_ts, end_ts, name, detail, process_name, color, source)
+     VALUES ('pc-local', ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  // Today: rapid consecutive VS Code ticks 5s apart -> must coalesce into 1 interval
+  insert.run('app', todayStart + 10 * 3_600_000, todayStart + 10 * 3_600_000 + 20_000, 'VS Code', 'a.ts', 'Code.exe', '#3b82f6', 'tracker');
+  insert.run('app', todayStart + 10 * 3_600_000 + 25_000, todayStart + 10 * 3_600_000 + 90_000, 'VS Code', 'b.ts', 'Code.exe', '#3b82f6', 'tracker');
+  // Yesterday: Chrome
+  insert.run('app', yestStart + 11 * 3_600_000, yestStart + 11 * 3_600_000 + 600_000, 'Chrome', 'Docs', 'chrome.exe', '#f59e0b', 'tracker');
+
+  // Historical: 60 days before cutoff + previous calendar year
+  const hist1Start = cutoffTs - 60 * 86_400_000 + 14 * 3_600_000;
+  insert.run('usage', hist1Start, hist1Start + 3_600_000, 'Active', null, null, '#22c55e', 'tracker');
+  insert.run('app', hist1Start, hist1Start + 2_400_000, 'Unreal Engine', null, 'UE.exe', '#60a5fa', 'tracker');
+  insert.run('tag', hist1Start, hist1Start + 3_600_000, 'Unreal Engine 5', null, null, '#60a5fa', 'manual');
+
+  const prevYear = now.getFullYear() - 1;
+  const histPrevYr = new Date(prevYear, 5, 15, 10, 0, 0, 0).getTime();
+  insert.run('usage', histPrevYr, histPrevYr + 1_800_000, 'Active', null, null, '#22c55e', 'manictime');
+  insert.run('app', histPrevYr, histPrevYr + 1_800_000, 'Rider', null, 'rider.exe', '#818cf8', 'manictime');
+  insert.run('tag', histPrevYr, histPrevYr + 1_800_000, 'Job', null, null, '#38bdf8', 'manictime');
+
+  // 1. Recent day bundles MUST be newest-first (today first!) and coalesced
+  const recentBundles = db.exportLocalDayBundles(30, 'TestPC');
+  assert.equal(recentBundles.length, 2);
+  assert.equal(recentBundles[0].date, today);
+  assert.equal(recentBundles[1].date, yesterday);
+  const todayApps = recentBundles[0].activities.filter((a) => a.track === 'app');
+  assert.equal(todayApps.length, 1);
+  assert.equal(todayApps[0].endTs - todayApps[0].startTs, 90_000);
+
+  // 2. Yearly archives MUST cover all history strictly before cutoffTs (newest year first)
+  const archives = db.exportLocalYearlyArchives(cutoffDate, 'TestPC');
+  assert.ok(archives.length >= 1);
+  assert.ok(archives.some((a) => a.year === String(prevYear)));
+  for (const arch of archives) {
+    assert.equal(arch.version, 2);
+    assert.equal(arch.kind, 'archive');
+    assert.ok(arch.toTs <= cutoffTs, 'Archive must never overlap recent 30d window');
+    assert.ok(arch.rows.length > 0);
+  }
+  const prevYearArch = archives.find((a) => a.year === String(prevYear));
+  assert.ok(prevYearArch.rows.some((r) => r[0] === 2 && r[3] === 'Job')); // tag preserved
+  assert.ok(prevYearArch.rows.some((r) => r[0] === 1 && r[3] === 'Rider')); // hourly app preserved
+});
+
+test('Desktop Statistics and Insights auto-fallback to Applications when Mobile has 0 tag blocks, and dedupes overlapping Active usage', () => {
+  const today = formatLocalDate(Date.now());
+  const { dayStartTs } = getDayBounds(today);
+
+  // PC active 10:00 - 11:00
+  const rawDb = db.getRawDb();
+  rawDb.prepare(
+    `INSERT INTO activities (device_id, track, start_ts, end_ts, name, color, source)
+     VALUES ('pc-local', 'usage', ?, ?, 'Active', '#22c55e', 'tracker')`
+  ).run(dayStartTs + 10 * 3_600_000, dayStartTs + 11 * 3_600_000);
+
+  // Android active 10:30 - 11:30 (overlaps 30 min with PC -> union should be 1.5h, NOT 2.0h!)
+  // AND Android has 0 tag blocks — ONLY app & usage intervals!
+  const androidUntagged = {
+    version: 1,
+    deviceId: 'android-untagged',
+    deviceName: 'Xiaomi',
+    platform: 'android',
+    date: today,
+    exportedAt: new Date().toISOString(),
+    activities: [
+      {
+        track: 'usage',
+        startTs: dayStartTs + 10 * 3_600_000 + 30 * 60_000,
+        endTs: dayStartTs + 11 * 3_600_000 + 30 * 60_000,
+        name: 'Active',
+        detail: null,
+        processName: null,
+        color: '#34d399',
+        tagName: null,
+        source: 'tracker',
+        aiConfidence: null,
+        isAiUnreviewed: false,
+      },
+      {
+        track: 'app',
+        startTs: dayStartTs + 10 * 3_600_000 + 30 * 60_000,
+        endTs: dayStartTs + 11 * 3_600_000 + 30 * 60_000,
+        name: 'YouTube',
+        detail: null,
+        processName: 'com.google.android.youtube',
+        color: '#ef4444',
+        tagName: null,
+        source: 'tracker',
+        aiConfidence: null,
+        isAiUnreviewed: false,
+      },
+    ],
+  };
+  db.importDeviceDayBundle(androidUntagged);
+
+  // Statistics in default 'tag' mode for Mobile MUST auto-fallback to 'app' instead of returning empty!
+  const mobStats = db.getTagStatistics({
+    fromDate: today,
+    toDate: today,
+    groupBy: 'day',
+    source: 'tag',
+    deviceFilter: 'android',
+  });
+  assert.equal(mobStats.effectiveSource, 'app');
+  assert.equal(mobStats.series.length, 1);
+  assert.equal(mobStats.series[0].tagName, 'YouTube');
+  assert.equal(mobStats.series[0].totalHours, 1);
+
+  // Insights in default 'tag' mode for Mobile MUST auto-fallback to 'app' and show YouTube!
+  const mobInsights = db.getInsights(7, 'tag', 'android');
+  assert.equal(mobInsights.effectiveSource, 'app');
+  assert.equal(mobInsights.tagDistribution.length, 1);
+  assert.equal(mobInsights.tagDistribution[0].name, 'YouTube');
+
+  // Combined All-devices Insights must merge overlapping PC + Android Active time (1.5h, not 2.0h!)
+  const allInsights = db.getInsights(7, 'app', 'all');
+  assert.equal(allInsights.totalActiveHours, 1.5);
+
+  // Importing a remote Android yearly archive must be idempotent
+  const prevYear = new Date().getFullYear() - 1;
+  const aFrom = new Date(prevYear, 0, 1, 0, 0, 0, 0).getTime();
+  const aTo = new Date(prevYear + 1, 0, 1, 0, 0, 0, 0).getTime();
+  const archBundle = {
+    version: 2,
+    kind: 'archive',
+    deviceId: 'android-untagged',
+    deviceName: 'Xiaomi',
+    platform: 'android',
+    year: String(prevYear),
+    fromDate: `${prevYear}-01-01`,
+    toDate: `${prevYear}-12-31`,
+    fromTs: aFrom,
+    toTs: aTo,
+    exportedAt: new Date().toISOString(),
+    rows: [
+      [1, aFrom + 3_600_000, aFrom + 7_200_000, 'Telegram', '#38bdf8', null, 0],
+      [0, aFrom + 3_600_000, aFrom + 7_200_000, 'Active', '#22c55e', null, 0],
+    ],
+  };
+  assert.equal(db.importDeviceArchiveBundle(archBundle), 2);
+  assert.equal(db.importDeviceArchiveBundle(archBundle), 2);
+  const archSearch = db.searchActivities({ query: 'Telegram', tracks: ['app'], deviceFilter: 'android' });
+  assert.equal(archSearch.total, 1);
+});

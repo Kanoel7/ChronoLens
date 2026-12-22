@@ -97,11 +97,13 @@ export type AnalyticsSource = 'tag' | 'app';
 export interface InsightsData {
   rangeDays: number;
   source: AnalyticsSource;
+  effectiveSource?: AnalyticsSource;
   fromDate: string;
   toDate: string;
   totalActiveHours: number;
   avgDailyActiveHours: number;
   avgDeepWorkHours: number;
+  avgDeepWorkPct?: number;
   avgSwitchesPerHour: number;
   peakFocusHour: number | null;
   hourlyProfile: HourlyProfileSlot[];
@@ -139,6 +141,7 @@ export interface StatsData {
   fromDate: string;
   toDate: string;
   groupBy: StatsGroupBy;
+  effectiveSource?: AnalyticsSource;
   buckets: string[];       // e.g. ["2026-11-01", ...] or ["2026-W45", ...] or ["2026-01", ...]
   bucketLabels: string[];  // human-friendly short labels
   totalTaggedHours: number;
@@ -377,6 +380,45 @@ export interface DeviceDayBundle {
   activities: SyncActivityRecord[];
 }
 
+/**
+ * Compact yearly historical archive covering dates strictly before the recent daily window.
+ * Tuple layout: [trackCode (0=usage,1=app,2=tag), startTs, endTs, name, color, tagName, sourceCode (0=tracker,1=manictime,2=manual,3=ai,4=rule)]
+ */
+export type CompactArchiveRow = [
+  number,
+  number,
+  number,
+  string,
+  string | null,
+  string | null,
+  number
+];
+
+export interface DeviceArchiveBundle {
+  version: 2;
+  kind: 'archive';
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  year: string;
+  fromDate: string;
+  toDate: string;
+  fromTs: number;
+  toTs: number;
+  exportedAt: string;
+  rows: CompactArchiveRow[];
+}
+
+export interface DeviceSyncManifest {
+  version: 2;
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  updatedAt: string;
+  recentCutoffDate: string;
+  files: Record<string, { hash: string; count: number; updatedAt: string }>;
+}
+
 export interface SyncTagRecord {
   name: string;
   color: string;
@@ -417,6 +459,7 @@ export interface SyncStatus {
   googleDriveEmail: string | null;
   googleDriveClientId: string;
   googleDriveHasSecret: boolean;
+  googleDriveAuthMode?: 'builtin-proxy' | 'custom-byok' | null;
   lastSyncAt: string | null;
   devices: DeviceInfo[];
 }
@@ -424,7 +467,11 @@ export interface SyncStatus {
 export interface SyncResult {
   ok: boolean;
   uploadedDays: number;
+  uploadedArchives?: number;
   downloadedDays: number;
+  downloadedArchives?: number;
+  skippedFiles?: number;
+  failedFiles?: number;
   importedIntervals: number;
   devicesFound: number;
   syncedAt: string;
