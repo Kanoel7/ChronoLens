@@ -45,7 +45,7 @@ type NavTab = 'timeline' | 'statistics' | 'insights' | 'search' | 'tags' | 'sett
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('timeline');
-  const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>('all');
+  const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>('pc');
   const [date, setDate] = useState<string>(() => formatDateStr(new Date()));
   const [timeline, setTimeline] = useState<DayTimelineData | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
@@ -216,9 +216,9 @@ export default function App() {
           <div className="flex items-center p-0.5 rounded-full bg-white/[0.04] border border-white/[0.08]">
             {(
               [
-                { id: 'all', label: 'All' },
                 { id: 'pc', label: 'PC', icon: <Monitor className="w-3 h-3" /> },
                 { id: 'android', label: 'Mobile', icon: <Smartphone className="w-3 h-3" /> },
+                { id: 'all', label: 'All' },
               ] as Array<{ id: DeviceFilter; label: string; icon?: React.ReactNode }>
             ).map((opt) => (
               <button
