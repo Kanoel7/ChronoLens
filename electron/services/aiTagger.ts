@@ -364,11 +364,20 @@ export class AiTaggerService {
         return `- ${conds.join(' AND ')} => "${r.tagName}"`;
       });
 
-    const examples = this.chronoDb.getHistoricalTagExamples(35);
+    const dayTimeline = this.chronoDb.getDayTimeline(dateStr);
+    const dayAppNames = dayTimeline.topApps.map((a) => a.name);
+    const corrections = this.chronoDb.getRelevantAiCorrections(dayAppNames, 15);
+    const correctionsText = corrections.map((c) => {
+      const titlesPart = c.sampleTitles.length > 0 ? ` | Titles [${c.sampleTitles.slice(0, 2).join(' / ')}]` : '';
+      const notesPart = c.notes ? ` | Note: "${c.notes.slice(0, 60)}"` : '';
+      return `- Apps [${c.apps.join(', ')}]${titlesPart}${notesPart} => NEVER tag as "${c.wrongTag}", ALWAYS tag as "${c.correctTag}"`;
+    });
+
+    const examples = this.chronoDb.getHistoricalTagExamples(45);
     const fewShotText =
       examples.length > 0
         ? examples
-            .slice(0, 12)
+            .slice(0, 14)
             .map((ex) => `- "${ex.tag}": typical apps [${ex.apps.join(', ')}], sample titles [${ex.sampleTitles.slice(0, 3).join(' / ')}]`)
             .join('\n')
         : 'No historical examples yet.';
@@ -378,6 +387,7 @@ export class AiTaggerService {
       'Your job is to group a user\'s raw daily computer activity into clean, conceptual semantic time blocks (typically 15 min to 3 hours each).',
       'Think conceptually, NOT by individual executable names: e.g. T3 Code + YouTube tutorial about AI + Chrome GitHub = one cohesive "Vibe Coding" block.',
       'Absorb brief distractions (e.g. 1-2 minutes checking Telegram or Spotify) into the surrounding deep-work block instead of fragmenting the timeline.',
+      'LEARNING FROM CORRECTIONS: Strictly obey "User-defined exact rules" and "Past AI mistakes corrected by the user" — if a pattern matches a previous correction, ALWAYS use the corrected tag and NEVER repeat the wrong tag.',
       'STRICT NON-OVERLAP RULE: Blocks MUST be strictly mutually exclusive and non-overlapping (every block must have start >= previous block\'s end).',
       'Never emit two overlapping blocks for the same time window — if multiple activities occur in a window, assign that entire window to the single dominant / higher-priority tag so total tagged hours never double-count or exceed actual computer usage.',
       'Do not overlap with any already-existing confirmed/manual tag blocks listed in the prompt.',
@@ -402,6 +412,9 @@ export class AiTaggerService {
       'Already-existing confirmed/manual tag blocks for this day (do NOT overlap these):',
       lockedText,
       '',
+      ...(correctionsText.length > 0
+        ? ['Past AI mistakes corrected by the user (CRITICAL — never repeat these):', ...correctionsText, '']
+        : []),
       'User historical tag patterns (few-shot reference):',
       fewShotText,
       '',

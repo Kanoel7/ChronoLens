@@ -145,3 +145,62 @@ test('imports Android day bundles idempotently and filters All / PC / Mobile acc
   assert.equal(pcBundles[0].activities.some((a) => a.name === 'Telegram'), false);
   assert.equal(pcBundles[0].activities.some((a) => a.name === 'VS Code'), true);
 });
+
+test('re-tagging an AI block promotes source to manual, records ai_correction, and prioritizes relevant corrections', () => {
+  const today = formatLocalDate(Date.now());
+  const { dayStartTs } = getDayBounds(today);
+
+  // Tracked activity: Chrome watching YouTube tutorial -> AI mistakenly tagged Entertainment
+  db.ingestTrackerTick({
+    ts: dayStartTs + 14 * 3_600_000,
+    processName: 'chrome.exe',
+    appName: 'Google Chrome',
+    windowTitle: 'Unreal Engine 5 C++ Tutorial - YouTube',
+    url: 'https://youtube.com/watch?v=123',
+    isAway: false,
+  });
+  db.ingestTrackerTick({
+    ts: dayStartTs + 14 * 3_600_000 + 10_000,
+    processName: 'chrome.exe',
+    appName: 'Google Chrome',
+    windowTitle: 'Unreal Engine 5 C++ Tutorial - YouTube',
+    url: 'https://youtube.com/watch?v=123',
+    isAway: false,
+  });
+
+  const aiBlock = db.createTagBlock({
+    startTs: dayStartTs + 14 * 3_600_000,
+    endTs: dayStartTs + 15 * 3_600_000,
+    tagName: 'Entertainment',
+    notes: 'YouTube video',
+    source: 'ai',
+    aiConfidence: 0.88,
+    isAiUnreviewed: true,
+  });
+  assert.equal(aiBlock.source, 'ai');
+
+  // User manually corrects it to "Unreal Engine 5"
+  db.updateTagBlock(aiBlock.id, { tagName: 'Unreal Engine 5', notes: 'UE5 study' });
+
+  // 1. Block must now be promoted to 'manual' and confirmed
+  const tl = db.getDayTimeline(today);
+  const updated = tl.tags.find((t) => t.id === aiBlock.id);
+  assert.equal(updated.source, 'manual');
+  assert.equal(updated.isAiUnreviewed, false);
+  assert.equal(updated.name, 'Unreal Engine 5');
+
+  // 2. Historical few-shot examples must now include "Unreal Engine 5"
+  const examples = db.getHistoricalTagExamples(20);
+  assert.ok(examples.some((ex) => ex.tag === 'Unreal Engine 5' && ex.apps.includes('Google Chrome')));
+
+  // 3. Relevant AI corrections must contain Entertainment -> Unreal Engine 5 for Google Chrome
+  const corrs = db.getRelevantAiCorrections(['Google Chrome'], 10);
+  assert.equal(corrs.length, 1);
+  assert.equal(corrs[0].wrongTag, 'Entertainment');
+  assert.equal(corrs[0].correctTag, 'Unreal Engine 5');
+  assert.ok(corrs[0].apps.includes('Google Chrome'));
+
+  // 4. TagsRulesBundle export includes corrections for sync with Android
+  const exported = db.exportTagsRulesBundle();
+  assert.equal(exported.corrections.length, 1);
+});

@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import {
   ActivityInterval,
+  AiCorrectionRecord,
   AnalyticsSource,
   AppSettings,
   DaySummaryApp,
@@ -429,6 +430,22 @@ export class ChronoDatabase {
             VALUES ('pc-local', 'Windows PC', 'windows', datetime('now'));
         `,
       },
+      {
+        version: 4,
+        name: 'ai_corrections_memory',
+        sql: `
+          CREATE TABLE IF NOT EXISTS ai_corrections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            wrong_tag TEXT NOT NULL,
+            correct_tag TEXT NOT NULL,
+            apps TEXT NOT NULL,
+            sample_titles TEXT,
+            notes TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+          CREATE INDEX IF NOT EXISTS idx_ai_corrections_created ON ai_corrections(created_at DESC);
+        `,
+      },
     ];
 
     for (const mig of migrations) {
@@ -754,17 +771,123 @@ export class ChronoDatabase {
       color = t.color;
     }
 
+    const oldName = String(row.name);
+    const oldSource = String(row.source);
+    const tagChanged = oldName.toLowerCase() !== name.toLowerCase();
+
     const startTs = patch.startTs !== undefined ? Math.round(patch.startTs) : Number(row.start_ts);
     const endTs = patch.endTs !== undefined ? Math.round(patch.endTs) : Number(row.end_ts);
     if (!(endTs > startTs)) throw new Error('A tag block must end after it starts');
     const detail = patch.notes !== undefined ? patch.notes : (row.detail !== null ? String(row.detail) : null);
-    const isAiUnreviewed = patch.confirmAi ? 0 : Number(row.is_ai_unreviewed);
+    const isAiUnreviewed = patch.confirmAi || tagChanged ? 0 : Number(row.is_ai_unreviewed);
+    // When the user manually re-tags a block, promote it to 'manual' so future AI runs learn from it!
+    const nextSource = tagChanged ? 'manual' : oldSource;
 
     this.db
       .prepare(
-        `UPDATE activities SET start_ts = ?, end_ts = ?, name = ?, detail = ?, color = ?, tag_id = ?, is_ai_unreviewed = ? WHERE id = ?`
+        `UPDATE activities SET start_ts = ?, end_ts = ?, name = ?, detail = ?, color = ?, tag_id = ?, source = ?, is_ai_unreviewed = ? WHERE id = ?`
       )
-      .run(startTs, endTs, name, detail, color, tagId, isAiUnreviewed, id);
+      .run(startTs, endTs, name, detail, color, tagId, nextSource, isAiUnreviewed, id);
+
+    // Record explicit correction memory whenever the user corrects an AI-generated (or any) tag
+    if (tagChanged && oldSource === 'ai') {
+      this.recordAiCorrection(oldName, name, startTs, endTs, detail);
+    }
+  }
+
+  public recordAiCorrection(
+    wrongTag: string,
+    correctTag: string,
+    startTs: number,
+    endTs: number,
+    notes: string | null = null
+  ): void {
+    const appRows = this.db
+      .prepare(
+        `SELECT name, detail FROM activities
+         WHERE track = 'app' AND start_ts >= ? AND start_ts < ? AND end_ts > ?
+         ORDER BY (end_ts - start_ts) DESC LIMIT 8`
+      )
+      .all(startTs - LONG_INTERVAL_MS, endTs, startTs);
+
+    const appSet = new Set<string>();
+    const titleSet = new Set<string>();
+    for (const a of appRows) {
+      if (appSet.size < 5) appSet.add(String(a.name));
+      if (a.detail && titleSet.size < 3) {
+        const clean = String(a.detail).trim().slice(0, 85);
+        if (clean) titleSet.add(clean);
+      }
+    }
+    const apps = Array.from(appSet);
+    if (apps.length === 0) return;
+
+    const appsKey = apps.join(', ');
+    const titlesStr = Array.from(titleSet).join(' | ');
+    const existing = this.db
+      .prepare(
+        `SELECT id FROM ai_corrections
+         WHERE lower(wrong_tag) = lower(?) AND lower(correct_tag) = lower(?) AND lower(apps) = lower(?)
+         LIMIT 1`
+      )
+      .get(wrongTag, correctTag, appsKey);
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE ai_corrections SET sample_titles = ?, notes = ?, created_at = datetime('now') WHERE id = ?`
+        )
+        .run(titlesStr || null, notes, Number(existing.id));
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO ai_corrections (wrong_tag, correct_tag, apps, sample_titles, notes)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(wrongTag, correctTag, appsKey, titlesStr || null, notes);
+    }
+  }
+
+  public getRelevantAiCorrections(dayAppNames: string[] = [], limit = 15): AiCorrectionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT wrong_tag, correct_tag, apps, sample_titles, notes, created_at
+         FROM ai_corrections
+         ORDER BY created_at DESC, id DESC
+         LIMIT 80`
+      )
+      .all();
+
+    const daySet = new Set(dayAppNames.map((n) => n.toLowerCase()));
+    const parsed = rows.map((r, idx) => {
+      const apps = String(r.apps)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const sampleTitles = r.sample_titles
+        ? String(r.sample_titles)
+            .split(' | ')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      const overlap = apps.reduce((acc, a) => acc + (daySet.has(a.toLowerCase()) ? 1 : 0), 0);
+      return {
+        record: {
+          wrongTag: String(r.wrong_tag),
+          correctTag: String(r.correct_tag),
+          apps,
+          sampleTitles,
+          notes: r.notes !== null ? String(r.notes) : null,
+          createdAt: String(r.created_at),
+        } satisfies AiCorrectionRecord,
+        overlap,
+        idx,
+      };
+    });
+
+    // Prioritize corrections matching today's apps, breaking ties by recency
+    parsed.sort((a, b) => (b.overlap !== a.overlap ? b.overlap - a.overlap : a.idx - b.idx));
+    return parsed.slice(0, limit).map((x) => x.record);
   }
 
   public deleteActivity(id: number): void {
@@ -1865,6 +1988,7 @@ export class ChronoDatabase {
           enabled: r.enabled,
         }))
         .filter((r) => r.tagName.length > 0),
+      corrections: this.getRelevantAiCorrections([], 40),
     };
   }
 
@@ -1888,6 +2012,31 @@ export class ChronoDatabase {
         priority: r.priority,
         enabled: r.enabled,
       });
+    }
+    for (const c of bundle.corrections ?? []) {
+      if (!c.wrongTag || !c.correctTag || !c.apps?.length) continue;
+      const appsKey = c.apps.join(', ');
+      const exists = this.db
+        .prepare(
+          `SELECT 1 FROM ai_corrections
+           WHERE lower(wrong_tag) = lower(?) AND lower(correct_tag) = lower(?) AND lower(apps) = lower(?)
+           LIMIT 1`
+        )
+        .get(c.wrongTag, c.correctTag, appsKey);
+      if (!exists) {
+        this.db
+          .prepare(
+            `INSERT INTO ai_corrections (wrong_tag, correct_tag, apps, sample_titles, notes)
+             VALUES (?, ?, ?, ?, ?)`
+          )
+          .run(
+            c.wrongTag,
+            c.correctTag,
+            appsKey,
+            c.sampleTitles?.length ? c.sampleTitles.join(' | ') : null,
+            c.notes ?? null
+          );
+      }
     }
   }
 

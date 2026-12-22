@@ -393,11 +393,21 @@ export interface SyncRuleRecord {
   enabled: boolean;
 }
 
+export interface AiCorrectionRecord {
+  wrongTag: string;
+  correctTag: string;
+  apps: string[];
+  sampleTitles: string[];
+  notes?: string | null;
+  createdAt?: string;
+}
+
 export interface TagsRulesBundle {
   version: 1;
   updatedAt: string;
   tags: SyncTagRecord[];
   rules: SyncRuleRecord[];
+  corrections?: AiCorrectionRecord[];
 }
 
 export interface SyncStatus {
