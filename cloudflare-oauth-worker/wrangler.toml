@@ -1,0 +1,6 @@
+name = "chronolens-oauth"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GOOGLE_CLIENT_ID = "270216637869-okrr51tt48hlj0o891cb7lqu61d23p13.apps.googleusercontent.com"

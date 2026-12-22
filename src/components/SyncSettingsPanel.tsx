@@ -8,6 +8,7 @@ import {
   KeyRound,
   Laptop,
   RefreshCw,
+  ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import type { SyncResult, SyncStatus } from '../../shared/types';
@@ -43,7 +44,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
-  const [showGuide, setShowGuide] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -51,8 +52,8 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
     const s = await window.chronolens.getSyncStatus();
     setStatus(s);
     setClientId(s.googleDriveClientId || '');
-    if (!s.googleDriveConnected && !s.googleDriveClientId) {
-      setShowGuide(true);
+    if (s.googleDriveClientId) {
+      setShowAdvanced(true);
     }
   };
 
@@ -71,7 +72,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
     if (parsed?.clientId) {
       setClientId(parsed.clientId);
       if (parsed.clientSecret) setClientSecret(parsed.clientSecret);
-      setMsg({ ok: true, text: 'JSON recognized — Client ID & Client Secret filled in automatically.' });
+      setMsg({ ok: true, text: 'JSON recognized — custom Client ID & Secret filled in.' });
       return;
     }
     setClientId(val);
@@ -82,7 +83,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
     setMsg(null);
     try {
       const res = await window.chronolens.connectGoogleDrive(
-        clientId,
+        clientId.trim(),
         clientSecret.trim() ? clientSecret : undefined
       );
       if (res.ok && res.status) {
@@ -131,7 +132,20 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
     }
   };
 
+  const handleClearCustomKey = async () => {
+    setClientId('');
+    setClientSecret('');
+    const s = await window.chronolens.updateSyncConfig({
+      googleDriveClientId: '',
+      googleDriveClientSecret: '',
+    });
+    setStatus(s);
+    setMsg(null);
+  };
+
   if (!status) return null;
+
+  const usingCustomKey = Boolean(clientId.trim());
 
   return (
     <section className="glass-panel rounded-2xl p-5 flex flex-col gap-4">
@@ -145,7 +159,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
               Google Drive Sync (Android ↔ Windows)
             </h2>
             <p className="text-[11px] text-zinc-400">
-              Free 24/7 cloud sync via your personal Google Drive folder (<span className="font-mono">ChronoLens/</span>)
+              Free 1-click 24/7 sync through your personal Google Drive folder (<span className="font-mono">ChronoLens/</span>)
             </p>
           </div>
         </div>
@@ -156,10 +170,10 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
         )}
       </div>
 
-      {/* Main Google Drive Card */}
+      {/* Main 1-Click Google Drive Card */}
       <div className="glass-card rounded-xl p-4 flex flex-col gap-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
             {status.googleDriveConnected && (
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
             )}
@@ -167,17 +181,17 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
               <div className="text-xs font-semibold text-zinc-100">
                 {status.googleDriveConnected
                   ? `Connected: ${status.googleDriveEmail || 'Google Account'}`
-                  : 'Connect your Google Drive'}
+                  : 'Sign in with Google to sync PC & Android'}
               </div>
-              <div className="text-[11px] text-zinc-400">
+              <div className="text-[11px] text-zinc-400 mt-0.5">
                 {status.googleDriveConnected
-                  ? 'Auto-syncs every 15 minutes with ChronoLens Android using drive.file scope'
-                  : 'Use the exact same Desktop OAuth Client ID & Secret as on your Android phone'}
+                  ? 'Auto-syncs every 15 minutes using private drive.file scope'
+                  : 'No API keys needed — sign into the same Google account on your phone and PC'}
               </div>
             </div>
           </div>
 
-          {status.googleDriveConnected && (
+          {status.googleDriveConnected ? (
             <div className="flex items-center gap-2">
               <button
                 disabled={busy}
@@ -198,104 +212,97 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
                 Disconnect
               </button>
             </div>
+          ) : (
+            <button
+              disabled={busy}
+              onClick={handleConnectDrive}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold text-white disabled:opacity-40 transition-colors shrink-0"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              {busy ? 'Connecting...' : 'Sign in with Google'}
+            </button>
           )}
         </div>
 
-        {!status.googleDriveConnected && (
-          <div className="flex flex-col gap-3">
-            {/* Collapsible 2-min quick guide (matching Android app!) */}
-            <button
-              type="button"
-              onClick={() => setShowGuide((v) => !v)}
-              className="w-full px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.08] border border-white/[0.08] flex items-center justify-between text-xs font-medium text-indigo-200 transition-colors"
-            >
-              <span>Where to get Client ID &amp; Client Secret? (2-min quick guide)</span>
-              {showGuide ? (
-                <ChevronUp className="w-4 h-4 shrink-0" />
-              ) : (
-                <ChevronDown className="w-4 h-4 shrink-0" />
-              )}
-            </button>
+        <div className="flex items-center gap-2 text-[11px] text-zinc-400 bg-white/[0.03] border border-white/[0.06] rounded-lg px-3 py-2">
+          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span>
+            Private by design: ChronoLens only sees files it creates in <span className="font-mono text-zinc-200">ChronoLens/</span> (<span className="font-mono">drive.file</span>). Tokens are encrypted with Windows DPAPI.
+          </span>
+        </div>
 
-            {showGuide && (
-              <div className="rounded-xl bg-black/30 border border-white/[0.08] p-3.5 text-xs text-zinc-300 space-y-2 leading-relaxed">
-                <p className="text-zinc-400">
-                  Already created credentials for your phone? Just paste the{' '}
-                  <strong className="text-zinc-200">exact same Client ID &amp; Client Secret</strong>{' '}
-                  (or paste the downloaded JSON into the first field) below — no need to create a second key!
-                </p>
-                <ol className="space-y-1 list-decimal list-inside text-zinc-300">
-                  <li>
-                    Open <strong>Google Cloud Console</strong> and create a project (e.g.{' '}
-                    <span className="font-mono">ChronoLens</span>).
-                  </li>
-                  <li>
-                    Go to <strong>APIs &amp; Services → Library</strong>, search{' '}
-                    <strong>Google Drive API</strong>, and click <strong>Enable</strong>.
-                  </li>
-                  <li>
-                    In <strong>OAuth consent screen</strong> choose <strong>External</strong> and add
-                    your Gmail under <strong>Test users</strong>.
-                  </li>
-                  <li>
-                    In <strong>Credentials → Create Credentials → OAuth client ID</strong> choose{' '}
-                    <strong>Desktop app</strong>.
-                  </li>
-                  <li>
-                    Copy <strong>Client ID</strong> + <strong>Client Secret</strong> (or paste the
-                    downloaded JSON file text straight into the Client ID field below).
-                  </li>
-                </ol>
+        {/* Collapsible Advanced BYOK option (tucked away for self-hosters) */}
+        {!status.googleDriveConnected && (
+          <div className="pt-1 border-t border-white/[0.06] flex flex-col gap-2.5">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
+              >
+                <span>Advanced: Use your own Google OAuth key</span>
+                {showAdvanced ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              {usingCustomKey && (
                 <button
                   type="button"
-                  onClick={() => void window.chronolens.openGoogleConsole()}
-                  className="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/35 text-xs font-semibold text-indigo-100 transition-colors"
+                  onClick={() => void handleClearCustomKey()}
+                  className="text-[11px] text-indigo-300 hover:underline"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Open Google Cloud Console
+                  Reset to built-in sign-in
                 </button>
+              )}
+            </div>
+
+            {showAdvanced && (
+              <div className="flex flex-col gap-2.5 pt-1">
+                <p className="text-[11px] text-zinc-500">
+                  Leave empty to use ChronoLens&apos;s built-in 1-click Google sign-in. Fill these only if you prefer your own Google Cloud Console project (or paste the downloaded JSON into Client ID).
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
+                    <span>Custom Client ID (optional)</span>
+                    <input
+                      type="text"
+                      value={clientId}
+                      onChange={(e) => handleClientIdChange(e.target.value)}
+                      placeholder="Leave empty for built-in sign-in"
+                      className="px-3 py-1.5 rounded-lg bg-black/30 border border-white/[0.1] text-xs font-mono text-zinc-200 outline-none focus:border-indigo-400"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
+                    <span className="flex items-center gap-1">
+                      <KeyRound className="w-3 h-3 text-indigo-300" />
+                      Custom Client Secret {status.googleDriveHasSecret ? '(saved)' : '(optional)'}
+                    </span>
+                    <input
+                      type="password"
+                      value={clientSecret}
+                      onChange={(e) => setClientSecret(e.target.value)}
+                      placeholder={status.googleDriveHasSecret ? '••••••••' : 'GOCSPX-...'}
+                      className="px-3 py-1.5 rounded-lg bg-black/30 border border-white/[0.1] text-xs font-mono text-zinc-200 outline-none focus:border-indigo-400"
+                    />
+                  </label>
+                </div>
+
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => void window.chronolens.openGoogleConsole()}
+                    className="inline-flex items-center gap-1.5 text-[11px] text-indigo-300 hover:text-indigo-200"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Open Google Cloud Console
+                  </button>
+                </div>
               </div>
             )}
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
-                <span>Google OAuth Client ID (or paste full JSON)</span>
-                <input
-                  type="text"
-                  value={clientId}
-                  onChange={(e) => handleClientIdChange(e.target.value)}
-                  placeholder="1234567890-xxxx.apps.googleusercontent.com"
-                  className="px-3 py-2 rounded-lg bg-black/30 border border-white/[0.1] text-xs font-mono text-zinc-200 outline-none focus:border-indigo-400"
-                />
-              </label>
-
-              <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
-                <span className="flex items-center gap-1">
-                  <KeyRound className="w-3 h-3 text-indigo-300" />
-                  Client Secret {status.googleDriveHasSecret ? '(saved — leave blank to keep)' : '(GOCSPX-...)'}
-                </span>
-                <input
-                  type="password"
-                  value={clientSecret}
-                  onChange={(e) => setClientSecret(e.target.value)}
-                  placeholder={status.googleDriveHasSecret ? '•••••••• (saved encrypted)' : 'GOCSPX-...'}
-                  className="px-3 py-2 rounded-lg bg-black/30 border border-white/[0.1] text-xs font-mono text-zinc-200 outline-none focus:border-indigo-400"
-                />
-              </label>
-            </div>
-
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-[11px] text-zinc-500">
-                Stored encrypted locally using Windows DPAPI. Only accesses files created by ChronoLens.
-              </span>
-              <button
-                disabled={busy || !clientId.trim()}
-                onClick={handleConnectDrive}
-                className="px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold text-white disabled:opacity-40 transition-colors shrink-0"
-              >
-                {busy ? 'Connecting...' : 'Sign in with Google'}
-              </button>
-            </div>
           </div>
         )}
       </div>

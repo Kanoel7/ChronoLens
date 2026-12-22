@@ -21,11 +21,19 @@ const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid email';
 const DRIVE_FOLDER_NAME = 'ChronoLens';
 const TAGS_RULES_FILENAME = 'tags-rules.json';
 
+// Built-in ChronoLens public OAuth Client ID + stateless Cloudflare Worker token exchange
+// (GOOGLE_CLIENT_SECRET never exists in source code or binaries; stores zero user data).
+const BUILTIN_GOOGLE_CLIENT_ID =
+  '270216637869-okrr51tt48hlj0o891cb7lqu61d23p13.apps.googleusercontent.com';
+const BUILTIN_OAUTH_PROXY_URL =
+  'https://chronolens-oauth.nhvwjfjbx.workers.dev/oauth/google/token';
+
 interface StoredGoogleTokens {
   accessToken: string;
   refreshToken?: string;
   expiresAt: number;
   email: string | null;
+  authMode?: 'builtin-proxy' | 'custom-byok';
 }
 
 function base64Url(buf: Buffer): string {
@@ -151,16 +159,26 @@ export class SyncService {
     clientIdInput?: string,
     clientSecretInput?: string
   ): Promise<{ ok: boolean; status?: SyncStatus; error?: string }> {
-    const clientId = (clientIdInput ?? this.chronoDb.getSetting('googleDriveClientId') ?? '').trim();
-    if (!clientId) {
-      return { ok: false, error: 'Enter your Google OAuth Client ID first.' };
-    }
-    this.chronoDb.setSetting('googleDriveClientId', clientId);
+    const customClientId = (clientIdInput !== undefined
+      ? clientIdInput
+      : this.chronoDb.getSetting('googleDriveClientId') ?? ''
+    ).trim();
 
-    if (clientSecretInput !== undefined && clientSecretInput.trim()) {
-      this.chronoDb.setSecret('googleDriveClientSecret', clientSecretInput.trim());
+    if (clientIdInput !== undefined) {
+      this.chronoDb.setSetting('googleDriveClientId', customClientId);
     }
-    const clientSecret = this.getGoogleClientSecret();
+    if (clientSecretInput !== undefined) {
+      const trimmedSec = clientSecretInput.trim();
+      if (trimmedSec) {
+        this.chronoDb.setSecret('googleDriveClientSecret', trimmedSec);
+      } else if (!customClientId) {
+        this.chronoDb.deleteSetting('googleDriveClientSecret');
+      }
+    }
+
+    const useCustom = Boolean(customClientId);
+    const clientId = useCustom ? customClientId : BUILTIN_GOOGLE_CLIENT_ID;
+    const customClientSecret = useCustom ? this.getGoogleClientSecret() : '';
 
     // Cleanly close any previous pending OAuth server before binding
     if (this.activeOAuthServer) {
@@ -239,29 +257,43 @@ export class SyncService {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
-    const tokenParams = new URLSearchParams({
-      client_id: clientId,
-      code,
-      code_verifier: verifier,
-      grant_type: 'authorization_code',
-      redirect_uri: GOOGLE_REDIRECT_URI,
-    });
-    if (clientSecret) {
-      tokenParams.set('client_secret', clientSecret);
+    let tokenRes: Response;
+    if (useCustom) {
+      const tokenParams = new URLSearchParams({
+        client_id: customClientId,
+        code,
+        code_verifier: verifier,
+        grant_type: 'authorization_code',
+        redirect_uri: GOOGLE_REDIRECT_URI,
+      });
+      if (customClientSecret) {
+        tokenParams.set('client_secret', customClientSecret);
+      }
+      tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: tokenParams.toString(),
+      });
+    } else {
+      tokenRes = await fetch(BUILTIN_OAUTH_PROXY_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: verifier,
+          redirect_uri: GOOGLE_REDIRECT_URI,
+        }),
+      });
     }
 
-    const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: tokenParams.toString(),
-    });
     if (!tokenRes.ok) {
       const errBody = await tokenRes.text().catch(() => '');
       if (errBody.includes('client_secret is missing')) {
         return {
           ok: false,
           error:
-            'Google requires your Client Secret (GOCSPX-...) for Desktop app OAuth keys. Paste Client Secret from Google Cloud Console and try again.',
+            'Google requires your Client Secret (GOCSPX-...) for custom Desktop OAuth keys. Paste Client Secret or clear custom fields to use built-in sign-in.',
         };
       }
       return {
@@ -293,6 +325,7 @@ export class SyncService {
       refreshToken: tokenJson.refresh_token,
       expiresAt: Date.now() + (tokenJson.expires_in ?? 3500) * 1000,
       email,
+      authMode: useCustom ? 'custom-byok' : 'builtin-proxy',
     });
     return { ok: true, status: this.getStatus() };
   }
@@ -307,21 +340,37 @@ export class SyncService {
     if (!tokens) throw new Error('Google Drive is not connected');
     if (Date.now() < tokens.expiresAt - 60_000) return tokens.accessToken;
     if (!tokens.refreshToken) throw new Error('Google Drive session expired — reconnect');
-    const clientId = (this.chronoDb.getSetting('googleDriveClientId') || '').trim();
-    const clientSecret = this.getGoogleClientSecret();
-    const refreshParams = new URLSearchParams({
-      client_id: clientId,
-      refresh_token: tokens.refreshToken,
-      grant_type: 'refresh_token',
-    });
-    if (clientSecret) {
-      refreshParams.set('client_secret', clientSecret);
+
+    const customClientId = (this.chronoDb.getSetting('googleDriveClientId') || '').trim();
+    const useProxy = tokens.authMode === 'builtin-proxy' || !customClientId;
+
+    let res: Response;
+    if (useProxy) {
+      res = await fetch(BUILTIN_OAUTH_PROXY_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: tokens.refreshToken,
+        }),
+      });
+    } else {
+      const clientSecret = this.getGoogleClientSecret();
+      const refreshParams = new URLSearchParams({
+        client_id: customClientId,
+        refresh_token: tokens.refreshToken,
+        grant_type: 'refresh_token',
+      });
+      if (clientSecret) {
+        refreshParams.set('client_secret', clientSecret);
+      }
+      res = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: refreshParams.toString(),
+      });
     }
-    const res = await fetch(GOOGLE_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: refreshParams.toString(),
-    });
+
     if (!res.ok) throw new Error(`Google token refresh failed (${res.status})`);
     const parsed = (await res.json()) as { access_token: string; expires_in?: number };
     this.saveGoogleTokens({
