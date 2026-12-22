@@ -19,6 +19,7 @@ import {
   AppSettings,
   AwayReturnEvent,
   BatchAiTagRequest,
+  CloudRestoreRequest,
   DeviceFilter,
   PeriodRecapRequest,
   SearchQuery,
@@ -496,6 +497,10 @@ function registerIpcHandlers(): void {
   );
   handle('sync:disconnectGoogleDrive', () => syncService.disconnectGoogleDrive());
   handle('sync:runGoogleDrive', () => syncService.syncGoogleDrive());
+  handle('sync:inspectCloudBackup', () => syncService.inspectCloudBackup());
+  handle('sync:restoreFromCloud', (_e, req: CloudRestoreRequest) =>
+    syncService.restoreFromGoogleDrive(req)
+  );
   handle('sync:openGoogleConsole', async () => {
     await shell.openExternal('https://console.cloud.google.com/apis/credentials');
   });
@@ -534,9 +539,16 @@ if (!gotLock) {
     backupService = new BackupService(chronoDb);
     authService = new OpenAIAuthService(chronoDb);
     aiTagger = new AiTaggerService(chronoDb, authService);
-    syncService = new SyncService(chronoDb, () => {
-      sendToWindow('sync:updated', syncService.getStatus());
-    });
+    syncService = new SyncService(
+      chronoDb,
+      () => {
+        sendToWindow('sync:updated', syncService.getStatus());
+      },
+      async () => {
+        const res = await backupService.createBackup('pre-restore');
+        return res.ok ? res.backup?.path ?? null : null;
+      }
+    );
 
     const appRoot = path.resolve(__dirname, '..', '..');
     updateService = new UpdateService(

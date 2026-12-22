@@ -10,6 +10,9 @@ import type {
   BatchAiTagProgress,
   BatchAiTagRequest,
   BatchAiTagResult,
+  CloudBackupCatalog,
+  CloudRestoreRequest,
+  CloudRestoreResult,
   DayTimelineData,
   DeviceFilter,
   InsightsData,
@@ -118,6 +121,8 @@ export interface ChronoLensApi {
   connectGoogleDrive: (clientId?: string, clientSecret?: string) => Promise<{ ok: boolean; status?: SyncStatus; error?: string }>;
   disconnectGoogleDrive: () => Promise<SyncStatus>;
   runGoogleDriveSync: () => Promise<SyncResult>;
+  inspectCloudBackup: () => Promise<CloudBackupCatalog>;
+  restoreFromCloud: (req: CloudRestoreRequest) => Promise<CloudRestoreResult>;
   openGoogleConsole: () => Promise<void>;
   onSyncUpdated: (cb: (status: SyncStatus) => void) => () => void;
 }
@@ -226,6 +231,8 @@ const api: ChronoLensApi = {
     ipcRenderer.invoke('sync:connectGoogleDrive', clientId, clientSecret),
   disconnectGoogleDrive: () => ipcRenderer.invoke('sync:disconnectGoogleDrive'),
   runGoogleDriveSync: () => ipcRenderer.invoke('sync:runGoogleDrive'),
+  inspectCloudBackup: () => ipcRenderer.invoke('sync:inspectCloudBackup'),
+  restoreFromCloud: (req) => ipcRenderer.invoke('sync:restoreFromCloud', req),
   openGoogleConsole: () => ipcRenderer.invoke('sync:openGoogleConsole'),
   onSyncUpdated: (cb) => {
     const listener = (_e: unknown, s: SyncStatus) => cb(s);

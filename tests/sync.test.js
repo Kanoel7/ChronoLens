@@ -362,3 +362,104 @@ test('Desktop Statistics and Insights auto-fallback to Applications when Mobile 
   const archSearch = db.searchActivities({ query: 'Telegram', tracks: ['app'], deviceFilter: 'android' });
   assert.equal(archSearch.total, 1);
 });
+
+test('selective PC cloud restore supports safe fill-missing and overwrite modes while normal sync protects pc-local', () => {
+  const now = new Date();
+  const today = formatLocalDate(now.getTime());
+  const yesterday = formatLocalDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime());
+  const { dayStartTs: todayStart } = getDayBounds(today);
+  const { dayStartTs: yestStart } = getDayBounds(yesterday);
+  const prevYear = now.getFullYear() - 1;
+  const jan10Start = new Date(prevYear, 0, 10, 10, 0, 0, 0).getTime();
+  const feb15Start = new Date(prevYear, 1, 15, 14, 0, 0, 0).getTime();
+  const yrFrom = new Date(prevYear, 0, 1, 0, 0, 0, 0).getTime();
+  const yrTo = new Date(prevYear + 1, 0, 1, 0, 0, 0, 0).getTime();
+
+  // Seed ONLY today and Feb 15 of prevYear locally on this PC (yesterday and Jan 10 are missing!)
+  const rawDb = db.getRawDb();
+  const ins = rawDb.prepare(
+    `INSERT INTO activities (device_id, track, start_ts, end_ts, name, color, source)
+     VALUES ('pc-local', ?, ?, ?, ?, ?, ?)`
+  );
+  ins.run('app', todayStart + 9 * 3_600_000, todayStart + 10 * 3_600_000, 'Local Today App', '#3b82f6', 'tracker');
+  ins.run('app', feb15Start, feb15Start + 3_600_000, 'Local Feb15 App', '#3b82f6', 'tracker');
+
+  // Coverage check before restore
+  const covBefore = db.getLocalDeviceCoverage('pc-local', [today, yesterday], [String(prevYear), String(prevYear - 1)]);
+  assert.equal(covBefore.totalRows, 2);
+  assert.deepEqual(covBefore.existingDates, [today]);
+  assert.deepEqual(covBefore.existingYears, [String(prevYear)]);
+
+  const cloudTodayBundle = {
+    version: 1,
+    deviceId: 'pc-local',
+    deviceName: 'My Old PC',
+    platform: 'windows',
+    date: today,
+    exportedAt: new Date().toISOString(),
+    activities: [
+      {
+        track: 'app',
+        startTs: todayStart + 11 * 3_600_000,
+        endTs: todayStart + 12 * 3_600_000,
+        name: 'Cloud Today App',
+        detail: null,
+        processName: 'cloud.exe',
+        color: '#22c55e',
+        tagName: null,
+        source: 'tracker',
+        aiConfidence: null,
+        isAiUnreviewed: false,
+      },
+    ],
+  };
+
+  const cloudYestBundle = {
+    ...cloudTodayBundle,
+    date: yesterday,
+    activities: [
+      {
+        ...cloudTodayBundle.activities[0],
+        startTs: yestStart + 11 * 3_600_000,
+        endTs: yestStart + 12 * 3_600_000,
+        name: 'Cloud Yesterday App',
+      },
+    ],
+  };
+
+  const cloudArchive = {
+    version: 2,
+    kind: 'archive',
+    deviceId: 'pc-local',
+    deviceName: 'My Old PC',
+    platform: 'windows',
+    year: String(prevYear),
+    fromDate: `${prevYear}-01-01`,
+    toDate: `${prevYear}-12-31`,
+    fromTs: yrFrom,
+    toTs: yrTo,
+    exportedAt: new Date().toISOString(),
+    rows: [
+      [1, jan10Start, jan10Start + 3_600_000, 'Cloud Jan10 App', '#818cf8', null, 0],
+      [1, feb15Start, feb15Start + 3_600_000, 'Cloud Feb15 App', '#818cf8', null, 0],
+    ],
+  };
+
+  // 1. Default normal sync MUST still ignore pc-local!
+  assert.equal(db.importDeviceDayBundle(cloudYestBundle), 0);
+  assert.equal(db.importDeviceArchiveBundle(cloudArchive), 0);
+
+  // 2. Safe fill-missing restore: restores missing yesterday & Jan 10, keeps local today & Feb 15 untouched!
+  assert.equal(db.importDeviceDayBundle(cloudTodayBundle, { allowLocalPc: true, mode: 'fill-missing' }), 0);
+  assert.equal(db.importDeviceDayBundle(cloudYestBundle, { allowLocalPc: true, mode: 'fill-missing' }), 1);
+  assert.equal(db.importDeviceArchiveBundle(cloudArchive, { allowLocalPc: true, mode: 'fill-missing' }), 1);
+
+  assert.equal(db.getDayTimeline(today, 'pc').apps[0].name, 'Local Today App');
+  assert.equal(db.getDayTimeline(yesterday, 'pc').apps[0].name, 'Cloud Yesterday App');
+  assert.equal(db.getDayTimeline(`${prevYear}-01-10`, 'pc').apps[0].name, 'Cloud Jan10 App');
+  assert.equal(db.getDayTimeline(`${prevYear}-02-15`, 'pc').apps[0].name, 'Local Feb15 App');
+
+  // 3. Overwrite restore: replaces local today with cloud today
+  assert.equal(db.importDeviceDayBundle(cloudTodayBundle, { allowLocalPc: true, mode: 'overwrite' }), 1);
+  assert.equal(db.getDayTimeline(today, 'pc').apps[0].name, 'Cloud Today App');
+});

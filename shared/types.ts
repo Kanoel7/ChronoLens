@@ -477,3 +477,65 @@ export interface SyncResult {
   syncedAt: string;
   error?: string;
 }
+
+export interface CloudBackupArchiveInfo {
+  year: string;
+  fileId: string;
+  fileName: string;
+  sizeBytes: number;
+  modifiedTime: string | null;
+  hasLocalData: boolean;
+}
+
+export interface CloudBackupDeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  isCurrentPc: boolean;
+  updatedAt: string | null;
+  recentDays: string[];
+  missingRecentDays: string[];
+  recentSizeBytes: number;
+  archives: CloudBackupArchiveInfo[];
+  localActivityCount: number;
+}
+
+export interface CloudBackupCatalog {
+  ok: boolean;
+  checkedAt: string;
+  hasTagsRules: boolean;
+  tagsRulesUpdatedAt: string | null;
+  tagsCount?: number;
+  rulesCount?: number;
+  devices: CloudBackupDeviceInfo[];
+  hasMissingPcHistory: boolean;
+  error?: string;
+}
+
+export interface CloudRestoreDeviceSelection {
+  deviceId: string;
+  includeRecentDays: boolean;
+  recentDates?: string[];
+  archiveYears: string[];
+}
+
+export interface CloudRestoreRequest {
+  restoreTagsRules: boolean;
+  mode: 'fill-missing' | 'overwrite';
+  selections: CloudRestoreDeviceSelection[];
+}
+
+export interface CloudRestoreResult {
+  ok: boolean;
+  mode: 'fill-missing' | 'overwrite';
+  tagsRestored: boolean;
+  restoredDays: number;
+  restoredArchives: number;
+  skippedDays: number;
+  skippedArchives: number;
+  failedFiles: number;
+  importedIntervals: number;
+  backupCreatedPath?: string | null;
+  restoredAt: string;
+  error?: string;
+}

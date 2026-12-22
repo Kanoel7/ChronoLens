@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Cloud,
+  CloudDownload,
   ExternalLink,
   KeyRound,
   Laptop,
@@ -12,7 +13,8 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import type { SyncResult, SyncStatus } from '../../shared/types';
+import type { CloudBackupCatalog, SyncResult, SyncStatus } from '../../shared/types';
+import { CloudRestoreModal } from './CloudRestoreModal';
 
 interface SyncSettingsPanelProps {
   onDataChanged: () => Promise<void>;
@@ -48,6 +50,21 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [cloudCatalog, setCloudCatalog] = useState<CloudBackupCatalog | null>(null);
+  const [restoreModalOpen, setRestoreModalOpen] = useState(false);
+
+  const checkCloudRestoreAvailability = async (connected: boolean) => {
+    if (!connected) {
+      setCloudCatalog(null);
+      return;
+    }
+    try {
+      const cat = await window.chronolens.inspectCloudBackup();
+      if (cat.ok) setCloudCatalog(cat);
+    } catch {
+      // non-fatal
+    }
+  };
 
   const load = async () => {
     const s = await window.chronolens.getSyncStatus();
@@ -56,6 +73,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
     if (s.googleDriveClientId) {
       setShowAdvanced(true);
     }
+    void checkCloudRestoreAvailability(s.googleDriveConnected);
   };
 
   useEffect(() => {
@@ -207,7 +225,7 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
           </div>
 
           {status.googleDriveConnected ? (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 disabled={busy}
                 onClick={handleSyncDrive}
@@ -217,9 +235,18 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
                 Sync Drive Now
               </button>
               <button
+                disabled={busy}
+                onClick={() => setRestoreModalOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-xs font-medium text-sky-100 disabled:opacity-50"
+              >
+                <CloudDownload className="w-3.5 h-3.5" />
+                Restore from Cloud...
+              </button>
+              <button
                 onClick={async () => {
                   const s = await window.chronolens.disconnectGoogleDrive();
                   setStatus(s);
+                  setCloudCatalog(null);
                   setMsg(null);
                 }}
                 className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] text-xs text-zinc-400 hover:text-zinc-200"
@@ -259,6 +286,38 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
             </button>
           </div>
         )}
+
+        {/* Proactive banner when Google Drive contains PC history missing on this PC */}
+        {status.googleDriveConnected && cloudCatalog?.hasMissingPcHistory && (() => {
+          const pcDev = cloudCatalog.devices.find((d) => d.isCurrentPc);
+          const missingDays = pcDev?.missingRecentDays.length ?? 0;
+          const missingYears = pcDev?.archives.filter((a) => !a.hasLocalData).map((a) => a.year) ?? [];
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 text-[11px] text-sky-100 bg-sky-500/12 border border-sky-400/35 rounded-lg px-3 py-2.5">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <CloudDownload className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Cloud history for this PC is available on Google Drive</strong> (
+                  {[
+                    missingDays > 0 ? `${missingDays} missing recent day${missingDays === 1 ? '' : 's'}` : null,
+                    missingYears.length > 0 ? `missing archive years: ${missingYears.join(', ')}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  ). Review and confirm what you want to restore — nothing is overwritten automatically.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setRestoreModalOpen(true)}
+                className="px-3 py-1.5 rounded-lg bg-sky-400/20 hover:bg-sky-400/30 border border-sky-300/40 text-sky-100 font-semibold shrink-0 disabled:opacity-50"
+              >
+                Review &amp; Restore...
+              </button>
+            </div>
+          );
+        })()}
 
         <div className="flex items-center gap-2 text-[11px] text-zinc-400 bg-white/[0.03] border border-white/[0.06] rounded-lg px-3 py-2">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -372,6 +431,17 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({ onDataChan
           </div>
         ))}
       </div>
+
+      {restoreModalOpen && (
+        <CloudRestoreModal
+          initialCatalog={cloudCatalog}
+          onClose={() => setRestoreModalOpen(false)}
+          onRestored={async () => {
+            await load();
+            await onDataChanged();
+          }}
+        />
+      )}
     </section>
   );
 };

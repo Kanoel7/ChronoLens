@@ -3,8 +3,14 @@ import http from 'http';
 import os from 'os';
 import { shell } from 'electron';
 import type {
+  CloudBackupArchiveInfo,
+  CloudBackupCatalog,
+  CloudBackupDeviceInfo,
+  CloudRestoreRequest,
+  CloudRestoreResult,
   DeviceArchiveBundle,
   DeviceDayBundle,
+  DevicePlatform,
   DeviceSyncManifest,
   SyncResult,
   SyncStatus,
@@ -136,10 +142,17 @@ export class SyncService {
   private startupSyncTimer: NodeJS.Timeout | null = null;
   private activeOAuthServer: http.Server | null = null;
   private syncInFlight: Promise<SyncResult> | null = null;
+  private restoreInFlight: Promise<CloudRestoreResult> | null = null;
   private onDataSynced?: () => void;
+  private onCreateSafetyBackup?: () => Promise<string | null>;
 
-  constructor(private chronoDb: ChronoDatabase, onDataSynced?: () => void) {
+  constructor(
+    private chronoDb: ChronoDatabase,
+    onDataSynced?: () => void,
+    onCreateSafetyBackup?: () => Promise<string | null>
+  ) {
     this.onDataSynced = onDataSynced;
+    this.onCreateSafetyBackup = onCreateSafetyBackup;
     if (!this.chronoDb.getSetting('pcDeviceName')) {
       this.chronoDb.setSetting('pcDeviceName', os.hostname() || 'Windows PC');
     }
@@ -678,6 +691,14 @@ export class SyncService {
       const cutoffDate = formatLocalDate(
         new Date(now.getFullYear(), now.getMonth(), now.getDate() - (RECENT_DAY_WINDOW - 1)).getTime()
       );
+      const preservedFiles: Record<string, { hash: string; count: number; updatedAt: string }> = {};
+      if (prevManifest?.files) {
+        for (const [fname, meta] of Object.entries(prevManifest.files)) {
+          if (byName.has(fname)) {
+            preservedFiles[fname] = meta;
+          }
+        }
+      }
       const nextManifest: DeviceSyncManifest = {
         version: 2,
         deviceId: 'pc-local',
@@ -685,7 +706,7 @@ export class SyncService {
         platform: 'windows',
         updatedAt: nowIso,
         recentCutoffDate: cutoffDate,
-        files: {},
+        files: preservedFiles,
       };
 
       // 3. Upload recent PC daily bundles NEWEST FIRST (today first!) with incremental skip + retry
@@ -917,6 +938,398 @@ export class SyncService {
         importedIntervals: 0,
         devicesFound: 1,
         syncedAt: nowIso,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Scans the Google Drive `ChronoLens/` folder without modifying local data, returning
+   * every device, recent daily range, yearly archive, and tags/rules snapshot available
+   * to selectively restore, annotated with what is missing vs already present locally.
+   */
+  public async inspectCloudBackup(): Promise<CloudBackupCatalog> {
+    const checkedAt = new Date().toISOString();
+    try {
+      const token = await this.getValidGoogleAccessToken();
+      const { allFolderIds } = await this.ensureDriveFolders(token);
+      const files = await this.listAllFolderFiles(token, allFolderIds);
+      const byName = new Map(files.map((f) => [f.name, f]));
+
+      // Tags & rules metadata
+      const tagsFile = byName.get(TAGS_RULES_FILENAME);
+      let tagsCount: number | undefined;
+      let rulesCount: number | undefined;
+      if (tagsFile) {
+        try {
+          const tr = await this.downloadDriveJson<TagsRulesBundle>(token, tagsFile.id);
+          if (tr?.version === 1) {
+            tagsCount = Array.isArray(tr.tags) ? tr.tags.length : 0;
+            rulesCount = Array.isArray(tr.rules) ? tr.rules.length : 0;
+          }
+        } catch {
+          // non-fatal — still show tags-rules file as available
+        }
+      }
+
+      // Read all device manifests in parallel to get friendly names, platforms, and cutoffs
+      const manifestFiles = files
+        .map((f) => ({ file: f, parsed: parseManifestFilename(f.name) }))
+        .filter((x): x is { file: DriveFileEntry; parsed: { deviceId: string } } => Boolean(x.parsed));
+
+      const manifestsByDevice = new Map<string, DeviceSyncManifest>();
+      await runWithConcurrency(manifestFiles, SYNC_CONCURRENCY, async ({ file, parsed }) => {
+        try {
+          const m = await this.downloadDriveJson<DeviceSyncManifest>(token, file.id);
+          if (m?.version === 2) {
+            manifestsByDevice.set(parsed.deviceId, m);
+          }
+        } catch {
+          // optional
+        }
+      });
+
+      const knownLocalDevices = new Map(this.chronoDb.listDevices().map((d) => [d.id, d]));
+
+      type Bucket = {
+        dayFiles: Array<{ date: string; file: DriveFileEntry }>;
+        archiveFiles: Array<{ year: string; file: DriveFileEntry }>;
+      };
+      const byDevice = new Map<string, Bucket>();
+      const getBucket = (devId: string): Bucket => {
+        let b = byDevice.get(devId);
+        if (!b) {
+          b = { dayFiles: [], archiveFiles: [] };
+          byDevice.set(devId, b);
+        }
+        return b;
+      };
+
+      for (const f of files) {
+        const dayParsed = parseDayBundleFilename(f.name);
+        if (dayParsed) {
+          getBucket(dayParsed.deviceId).dayFiles.push({ date: dayParsed.date, file: f });
+          continue;
+        }
+        const archParsed = parseArchiveBundleFilename(f.name);
+        if (archParsed) {
+          getBucket(archParsed.deviceId).archiveFiles.push({ year: archParsed.year, file: f });
+        }
+      }
+
+      const devices: CloudBackupDeviceInfo[] = [];
+      let hasMissingPcHistory = false;
+
+      for (const [deviceId, bucket] of byDevice.entries()) {
+        const manifest = manifestsByDevice.get(deviceId);
+        const archiveYearsSet = new Set(bucket.archiveFiles.map((a) => a.year));
+
+        // Filter out legacy daily files already folded into a yearly archive for that device
+        const cutoff = manifest?.recentCutoffDate;
+        const effectiveDays = bucket.dayFiles
+          .filter((d) => !(cutoff && d.date < cutoff && archiveYearsSet.has(d.date.slice(0, 4))))
+          .sort((a, b) => b.date.localeCompare(a.date));
+
+        const sortedArchives = [...bucket.archiveFiles].sort((a, b) => b.year.localeCompare(a.year));
+        const recentDates = effectiveDays.map((d) => d.date);
+        const archiveYears = sortedArchives.map((a) => a.year);
+
+        const localCov = this.chronoDb.getLocalDeviceCoverage(deviceId, recentDates, archiveYears);
+        const existingDateSet = new Set(localCov.existingDates);
+        const existingYearSet = new Set(localCov.existingYears);
+
+        const missingRecentDays = recentDates.filter((d) => !existingDateSet.has(d));
+        const recentSizeBytes = effectiveDays.reduce(
+          (acc, d) => acc + (d.file.size ? Number(d.file.size) || 0 : 0),
+          0
+        );
+
+        const archives: CloudBackupArchiveInfo[] = sortedArchives.map((a) => ({
+          year: a.year,
+          fileId: a.file.id,
+          fileName: a.file.name,
+          sizeBytes: a.file.size ? Number(a.file.size) || 0 : 0,
+          modifiedTime: a.file.modifiedTime ?? null,
+          hasLocalData: existingYearSet.has(a.year),
+        }));
+
+        const localDev = knownLocalDevices.get(deviceId);
+        const isCurrentPc = deviceId === 'pc-local';
+        const platform: DevicePlatform =
+          manifest?.platform ??
+          localDev?.platform ??
+          (isCurrentPc ? 'windows' : deviceId.startsWith('ios') ? 'ios' : 'android');
+        const deviceName =
+          manifest?.deviceName ||
+          localDev?.name ||
+          (isCurrentPc ? this.getPcName() : deviceId);
+
+        let updatedAt: string | null = manifest?.updatedAt ?? null;
+        if (!updatedAt) {
+          const latestMod = [...effectiveDays.map((d) => d.file.modifiedTime), ...sortedArchives.map((a) => a.file.modifiedTime)]
+            .filter((x): x is string => Boolean(x))
+            .sort()
+            .pop();
+          updatedAt = latestMod ?? null;
+        }
+
+        if (isCurrentPc && (missingRecentDays.length > 0 || archives.some((a) => !a.hasLocalData))) {
+          hasMissingPcHistory = true;
+        }
+
+        devices.push({
+          deviceId,
+          deviceName,
+          platform,
+          isCurrentPc,
+          updatedAt,
+          recentDays: recentDates,
+          missingRecentDays,
+          recentSizeBytes,
+          archives,
+          localActivityCount: localCov.totalRows,
+        });
+      }
+
+      devices.sort((a, b) => {
+        if (a.isCurrentPc !== b.isCurrentPc) return a.isCurrentPc ? -1 : 1;
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      });
+
+      return {
+        ok: true,
+        checkedAt,
+        hasTagsRules: Boolean(tagsFile),
+        tagsRulesUpdatedAt: tagsFile?.modifiedTime ?? null,
+        tagsCount,
+        rulesCount,
+        devices,
+        hasMissingPcHistory,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        checkedAt,
+        hasTagsRules: false,
+        tagsRulesUpdatedAt: null,
+        devices: [],
+        hasMissingPcHistory: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Selectively restores chosen devices, recent days, yearly archives, and/or tags & rules
+   * from Google Drive after explicit user confirmation. Supports both `pc-local` and mobile devices.
+   */
+  public restoreFromGoogleDrive(req: CloudRestoreRequest): Promise<CloudRestoreResult> {
+    if (this.restoreInFlight) return this.restoreInFlight;
+    this.restoreInFlight = this.runRestoreFromGoogleDriveInternal(req).finally(() => {
+      this.restoreInFlight = null;
+    });
+    return this.restoreInFlight;
+  }
+
+  private async runRestoreFromGoogleDriveInternal(
+    req: CloudRestoreRequest
+  ): Promise<CloudRestoreResult> {
+    const restoredAt = new Date().toISOString();
+    const mode = req.mode === 'overwrite' ? 'overwrite' : 'fill-missing';
+
+    // Wait for any in-flight background sync before touching SQLite
+    if (this.syncInFlight) {
+      try {
+        await this.syncInFlight;
+      } catch {
+        // ignore
+      }
+    }
+
+    const hasSelection =
+      req.restoreTagsRules ||
+      req.selections.some((s) => s.includeRecentDays || s.archiveYears.length > 0);
+    if (!hasSelection) {
+      return {
+        ok: false,
+        mode,
+        tagsRestored: false,
+        restoredDays: 0,
+        restoredArchives: 0,
+        skippedDays: 0,
+        skippedArchives: 0,
+        failedFiles: 0,
+        importedIntervals: 0,
+        restoredAt,
+        error: 'No history items selected to restore.',
+      };
+    }
+
+    try {
+      const token = await this.getValidGoogleAccessToken();
+      const { allFolderIds } = await this.ensureDriveFolders(token);
+      const files = await this.listAllFolderFiles(token, allFolderIds);
+      const byName = new Map(files.map((f) => [f.name, f]));
+
+      // Create an automatic local SQLite safety backup before overwriting existing data
+      let backupCreatedPath: string | null = null;
+      if (mode === 'overwrite' && this.onCreateSafetyBackup) {
+        try {
+          backupCreatedPath = await this.onCreateSafetyBackup();
+        } catch {
+          // non-fatal
+        }
+      }
+
+      let tagsRestored = false;
+      let restoredDays = 0;
+      let restoredArchives = 0;
+      let skippedDays = 0;
+      let skippedArchives = 0;
+      let failedFiles = 0;
+      let importedIntervals = 0;
+
+      // 1. Restore tags, rules & AI corrections FIRST so restored intervals link cleanly to tag IDs
+      if (req.restoreTagsRules) {
+        const tagsFile = byName.get(TAGS_RULES_FILENAME);
+        if (tagsFile) {
+          try {
+            const parsed = await this.downloadDriveJson<TagsRulesBundle>(token, tagsFile.id);
+            if (parsed?.version === 1) {
+              this.chronoDb.importTagsRulesBundle(parsed);
+              tagsRestored = true;
+            }
+          } catch {
+            failedFiles++;
+          }
+        }
+      }
+
+      // Inspect manifests for selected devices so we skip redundant pre-cutoff daily files
+      const cutoffsByDevice = new Map<string, string>();
+      for (const sel of req.selections) {
+        const mf = byName.get(manifestFilename(sel.deviceId));
+        if (!mf) continue;
+        try {
+          const m = await this.downloadDriveJson<DeviceSyncManifest>(token, mf.id);
+          if (m?.version === 2 && m.recentCutoffDate) {
+            cutoffsByDevice.set(sel.deviceId, m.recentCutoffDate);
+          }
+        } catch {
+          // optional
+        }
+      }
+
+      const importedVersions = this.loadImportedFileVersions();
+      const dayTasks: Array<{ file: DriveFileEntry; deviceId: string; date: string }> = [];
+      const archiveTasks: Array<{ file: DriveFileEntry; deviceId: string; year: string }> = [];
+
+      for (const sel of req.selections) {
+        if (sel.includeRecentDays) {
+          const explicitDates =
+            sel.recentDates && sel.recentDates.length > 0 ? new Set(sel.recentDates) : null;
+          const cutoff = cutoffsByDevice.get(sel.deviceId);
+          for (const f of files) {
+            const parsed = parseDayBundleFilename(f.name);
+            if (!parsed || parsed.deviceId !== sel.deviceId) continue;
+            if (explicitDates && !explicitDates.has(parsed.date)) continue;
+            if (!explicitDates && cutoff && parsed.date < cutoff) {
+              const hasArch = byName.has(
+                archiveBundleFilename(sel.deviceId, parsed.date.slice(0, 4))
+              );
+              if (hasArch) continue;
+            }
+            dayTasks.push({ file: f, deviceId: sel.deviceId, date: parsed.date });
+          }
+        }
+
+        const uniqueYears = Array.from(new Set(sel.archiveYears)).sort((a, b) => b.localeCompare(a));
+        for (const yr of uniqueYears) {
+          const fname = archiveBundleFilename(sel.deviceId, yr);
+          const f = byName.get(fname);
+          if (f) {
+            archiveTasks.push({ file: f, deviceId: sel.deviceId, year: yr });
+          }
+        }
+      }
+
+      // Newest first
+      dayTasks.sort((a, b) => b.date.localeCompare(a.date));
+      archiveTasks.sort((a, b) => b.year.localeCompare(a.year));
+
+      await runWithConcurrency(dayTasks, SYNC_CONCURRENCY, async ({ file, deviceId }) => {
+        try {
+          const bundle = await this.downloadDriveJson<DeviceDayBundle>(token, file.id);
+          if (bundle?.version !== 1) return;
+          const count = this.chronoDb.importDeviceDayBundle(bundle, {
+            allowLocalPc: true,
+            mode,
+          });
+          if (count > 0) {
+            restoredDays++;
+            importedIntervals += count;
+          } else {
+            skippedDays++;
+          }
+          if (deviceId !== 'pc-local') {
+            importedVersions[file.name] = `${file.modifiedTime || ''}:${file.size || ''}`;
+          }
+        } catch {
+          failedFiles++;
+        }
+      });
+
+      await runWithConcurrency(archiveTasks, SYNC_CONCURRENCY, async ({ file, deviceId }) => {
+        try {
+          const archive = await this.downloadDriveJson<DeviceArchiveBundle>(token, file.id);
+          if (archive?.version !== 2 || archive.kind !== 'archive') return;
+          const count = this.chronoDb.importDeviceArchiveBundle(archive, {
+            allowLocalPc: true,
+            mode,
+          });
+          if (count > 0) {
+            restoredArchives++;
+            importedIntervals += count;
+          } else {
+            skippedArchives++;
+          }
+          if (deviceId !== 'pc-local') {
+            importedVersions[file.name] = `${file.modifiedTime || ''}:${file.size || ''}`;
+          }
+        } catch {
+          failedFiles++;
+        }
+      });
+
+      this.saveImportedFileVersions(importedVersions);
+      this.chronoDb.setSetting('lastDeviceSyncAt', restoredAt);
+      this.onDataSynced?.();
+
+      return {
+        ok: true,
+        mode,
+        tagsRestored,
+        restoredDays,
+        restoredArchives,
+        skippedDays,
+        skippedArchives,
+        failedFiles,
+        importedIntervals,
+        backupCreatedPath,
+        restoredAt,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        mode,
+        tagsRestored: false,
+        restoredDays: 0,
+        restoredArchives: 0,
+        skippedDays: 0,
+        skippedArchives: 0,
+        failedFiles: 0,
+        importedIntervals: 0,
+        restoredAt,
         error: err instanceof Error ? err.message : String(err),
       };
     }

@@ -2446,11 +2446,74 @@ export class ChronoDatabase {
     return archives;
   }
 
-  public importDeviceDayBundle(bundle: DeviceDayBundle): number {
-    if (!bundle || bundle.version !== 1 || !bundle.deviceId || bundle.deviceId === 'pc-local') {
+  public getLocalDeviceCoverage(
+    deviceId: string,
+    candidateDates: string[],
+    candidateYears: string[]
+  ): { totalRows: number; existingDates: string[]; existingYears: string[] } {
+    this.flushOpenIntervals();
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM activities WHERE device_id = ? AND track != 'document'")
+      .get(deviceId) as { cnt?: number } | undefined;
+    const totalRows = Number(countRow?.cnt ?? 0);
+    if (totalRows === 0) {
+      return { totalRows: 0, existingDates: [], existingYears: [] };
+    }
+
+    const existsStmt = this.db.prepare(
+      `SELECT 1 FROM activities
+       WHERE device_id = ? AND track != 'document' AND start_ts < ? AND end_ts > ?
+       LIMIT 1`
+    );
+
+    const existingDates: string[] = [];
+    for (const dateStr of candidateDates) {
+      const { dayStartTs, dayEndTs } = getDayBounds(dateStr);
+      if (existsStmt.get(deviceId, dayEndTs, dayStartTs)) {
+        existingDates.push(dateStr);
+      }
+    }
+
+    const existingYears: string[] = [];
+    for (const yr of candidateYears) {
+      const { dayStartTs: yStart } = getDayBounds(`${yr}-01-01`);
+      const { dayEndTs: yEnd } = getDayBounds(`${yr}-12-31`);
+      if (existsStmt.get(deviceId, yEnd, yStart)) {
+        existingYears.push(yr);
+      }
+    }
+
+    return { totalRows, existingDates, existingYears };
+  }
+
+  public importDeviceDayBundle(
+    bundle: DeviceDayBundle,
+    options?: { allowLocalPc?: boolean; mode?: 'overwrite' | 'fill-missing' }
+  ): number {
+    const allowLocalPc = Boolean(options?.allowLocalPc);
+    const mode = options?.mode ?? 'overwrite';
+    if (!bundle || bundle.version !== 1 || !bundle.deviceId) {
       return 0;
     }
+    if (bundle.deviceId === 'pc-local' && !allowLocalPc) {
+      return 0;
+    }
+    this.flushOpenIntervals();
     const { dayStartTs, dayEndTs } = getDayBounds(bundle.date);
+
+    if (mode === 'fill-missing') {
+      const hasExisting = this.db
+        .prepare(
+          `SELECT 1 FROM activities
+           WHERE device_id = ? AND track != 'document' AND start_ts < ? AND end_ts > ?
+           LIMIT 1`
+        )
+        .get(bundle.deviceId, dayEndTs, dayStartTs);
+      if (hasExisting) {
+        return 0;
+      }
+    }
+
     const tagByName = new Map(this.listTags().map((t) => [t.name.toLowerCase(), t]));
     let imported = 0;
 
@@ -2458,13 +2521,15 @@ export class ChronoDatabase {
       this.upsertDevice({
         id: bundle.deviceId,
         name: bundle.deviceName || bundle.deviceId,
-        platform: bundle.platform || 'android',
+        platform: bundle.platform || (bundle.deviceId === 'pc-local' ? 'windows' : 'android'),
         lastSyncAt: bundle.exportedAt || new Date().toISOString(),
       });
 
-      this.db
-        .prepare('DELETE FROM activities WHERE device_id = ? AND end_ts > ? AND start_ts < ?')
-        .run(bundle.deviceId, dayStartTs, dayEndTs);
+      if (mode === 'overwrite') {
+        this.db
+          .prepare('DELETE FROM activities WHERE device_id = ? AND end_ts > ? AND start_ts < ?')
+          .run(bundle.deviceId, dayStartTs, dayEndTs);
+      }
 
       const insertStmt = this.db.prepare(
         `INSERT OR REPLACE INTO activities
@@ -2498,16 +2563,34 @@ export class ChronoDatabase {
     return imported;
   }
 
-  public importDeviceArchiveBundle(bundle: DeviceArchiveBundle): number {
-    if (
-      !bundle ||
-      bundle.version !== 2 ||
-      bundle.kind !== 'archive' ||
-      !bundle.deviceId ||
-      bundle.deviceId === 'pc-local'
-    ) {
+  public importDeviceArchiveBundle(
+    bundle: DeviceArchiveBundle,
+    options?: { allowLocalPc?: boolean; mode?: 'overwrite' | 'fill-missing' }
+  ): number {
+    const allowLocalPc = Boolean(options?.allowLocalPc);
+    const mode = options?.mode ?? 'overwrite';
+    if (!bundle || bundle.version !== 2 || bundle.kind !== 'archive' || !bundle.deviceId) {
       return 0;
     }
+    if (bundle.deviceId === 'pc-local' && !allowLocalPc) {
+      return 0;
+    }
+    this.flushOpenIntervals();
+
+    const existingDates = new Set<string>();
+    if (mode === 'fill-missing') {
+      const dateRows = this.db
+        .prepare(
+          `SELECT DISTINCT strftime('%Y-%m-%d', start_ts / 1000, 'unixepoch', 'localtime') AS d
+           FROM activities
+           WHERE device_id = ? AND track != 'document' AND start_ts >= ? AND start_ts < ?`
+        )
+        .all(bundle.deviceId, bundle.fromTs, bundle.toTs) as Array<{ d?: string | null }>;
+      for (const r of dateRows) {
+        if (r.d) existingDates.add(String(r.d));
+      }
+    }
+
     const tagByName = new Map(this.listTags().map((t) => [t.name.toLowerCase(), t]));
     let imported = 0;
 
@@ -2515,13 +2598,15 @@ export class ChronoDatabase {
       this.upsertDevice({
         id: bundle.deviceId,
         name: bundle.deviceName || bundle.deviceId,
-        platform: bundle.platform || 'android',
+        platform: bundle.platform || (bundle.deviceId === 'pc-local' ? 'windows' : 'android'),
         lastSyncAt: bundle.exportedAt || new Date().toISOString(),
       });
 
-      this.db
-        .prepare('DELETE FROM activities WHERE device_id = ? AND end_ts > ? AND start_ts < ?')
-        .run(bundle.deviceId, bundle.fromTs, bundle.toTs);
+      if (mode === 'overwrite') {
+        this.db
+          .prepare('DELETE FROM activities WHERE device_id = ? AND end_ts > ? AND start_ts < ?')
+          .run(bundle.deviceId, bundle.fromTs, bundle.toTs);
+      }
 
       const insertStmt = this.db.prepare(
         `INSERT OR REPLACE INTO activities
@@ -2532,6 +2617,10 @@ export class ChronoDatabase {
       for (let i = 0; i < (bundle.rows ?? []).length; i++) {
         const row = bundle.rows[i];
         if (!row || row[2] <= row[1]) continue;
+        if (mode === 'fill-missing' && existingDates.size > 0) {
+          const rowDate = formatLocalDate(row[1]);
+          if (existingDates.has(rowDate)) continue;
+        }
         const track = ARCHIVE_CODE_TO_TRACK[row[0]] ?? 'app';
         const name = String(row[3] || 'Unknown');
         const color = row[4] ?? null;
