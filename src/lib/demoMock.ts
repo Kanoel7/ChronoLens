@@ -366,14 +366,10 @@ export function installDemoMockIfNeeded(): void {
     getSyncStatus: async () => ({
       pcDeviceId: 'pc-local',
       pcDeviceName: 'Windows PC',
-      lanEnabled: true,
-      lanPort: 43821,
-      lanUrl: 'http://192.168.1.42:43821',
-      lanPairToken: 'demo-token',
-      pairingUri: 'chronolens://pair?url=http%3A%2F%2F192.168.1.42%3A43821&token=demo-token&name=Windows+PC',
       googleDriveConnected: false,
       googleDriveEmail: null,
       googleDriveClientId: '',
+      googleDriveHasSecret: false,
       lastSyncAt: null,
       devices: [{ id: 'pc-local', name: 'Windows PC', platform: 'windows', lastSyncAt: new Date().toISOString() }],
     }),
@@ -388,6 +384,7 @@ export function installDemoMockIfNeeded(): void {
       devicesFound: 1,
       syncedAt: new Date().toISOString(),
     }),
+    openGoogleConsole: noop,
     onSyncUpdated: () => () => {},
   } as ChronoLensApi;
 }

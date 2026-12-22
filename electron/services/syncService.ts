@@ -10,7 +10,6 @@ import type {
 } from '../../shared/types';
 import { ChronoDatabase } from '../db/database';
 
-const DEFAULT_LAN_PORT = 43821;
 const GOOGLE_OAUTH_PORT = 43825;
 const GOOGLE_REDIRECT_URI = `http://127.0.0.1:${GOOGLE_OAUTH_PORT}/oauth/google`;
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -33,19 +32,6 @@ function base64Url(buf: Buffer): string {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function getLocalLanIp(): string | null {
-  const ifaces = os.networkInterfaces();
-  for (const list of Object.values(ifaces)) {
-    if (!list) continue;
-    for (const addr of list) {
-      if (addr.family === 'IPv4' && !addr.internal && !addr.address.startsWith('169.254.')) {
-        return addr.address;
-      }
-    }
-  }
-  return null;
-}
-
 function dayBundleFilename(deviceId: string, date: string): string {
   const safeId = deviceId.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `day-${safeId}-${date}.json`;
@@ -58,25 +44,18 @@ function parseDayBundleFilename(filename: string): { deviceId: string; date: str
 }
 
 export class SyncService {
-  private lanServer: http.Server | null = null;
   private autoSyncTimer: NodeJS.Timeout | null = null;
+  private activeOAuthServer: http.Server | null = null;
   private onDataSynced?: () => void;
 
   constructor(private chronoDb: ChronoDatabase, onDataSynced?: () => void) {
     this.onDataSynced = onDataSynced;
-    if (!this.chronoDb.getSetting('lanPairToken')) {
-      this.chronoDb.setSetting('lanPairToken', crypto.randomBytes(16).toString('hex'));
-    }
     if (!this.chronoDb.getSetting('pcDeviceName')) {
       this.chronoDb.setSetting('pcDeviceName', os.hostname() || 'Windows PC');
     }
   }
 
   public start(): void {
-    const lanEnabled = this.chronoDb.getSetting('lanSyncEnabled') !== 'false';
-    if (lanEnabled) {
-      this.startLanServer();
-    }
     // Periodic Google Drive sync every 15 minutes when connected
     this.autoSyncTimer = setInterval(() => {
       if (this.loadGoogleTokens()) {
@@ -90,20 +69,18 @@ export class SyncService {
       clearInterval(this.autoSyncTimer);
       this.autoSyncTimer = null;
     }
-    this.stopLanServer();
+    if (this.activeOAuthServer) {
+      try {
+        this.activeOAuthServer.close();
+      } catch {
+        // ignore
+      }
+      this.activeOAuthServer = null;
+    }
   }
 
   private getPcName(): string {
     return this.chronoDb.getSetting('pcDeviceName') || os.hostname() || 'Windows PC';
-  }
-
-  private getPairToken(): string {
-    let tok = this.chronoDb.getSetting('lanPairToken');
-    if (!tok) {
-      tok = crypto.randomBytes(16).toString('hex');
-      this.chronoDb.setSetting('lanPairToken', tok);
-    }
-    return tok;
   }
 
   private loadGoogleTokens(): StoredGoogleTokens | null {
@@ -124,33 +101,23 @@ export class SyncService {
     }
   }
 
+  private getGoogleClientSecret(): string {
+    return (this.chronoDb.getSecret('googleDriveClientSecret') || '').trim();
+  }
+
   public getStatus(): SyncStatus {
-    const lanIp = getLocalLanIp();
-    const lanEnabled = this.lanServer !== null;
-    const lanUrl = lanIp ? `http://${lanIp}:${DEFAULT_LAN_PORT}` : null;
-    const token = this.getPairToken();
     const pcName = this.getPcName();
     const clientId = this.chronoDb.getSetting('googleDriveClientId') || '';
+    const hasSecret = Boolean(this.getGoogleClientSecret());
     const tokens = this.loadGoogleTokens();
-
-    let pairingUri: string | null = null;
-    if (lanUrl) {
-      const qs = new URLSearchParams({ url: lanUrl, token, name: pcName });
-      if (clientId) qs.set('gclient', clientId);
-      pairingUri = `chronolens://pair?${qs.toString()}`;
-    }
 
     return {
       pcDeviceId: 'pc-local',
       pcDeviceName: pcName,
-      lanEnabled,
-      lanPort: DEFAULT_LAN_PORT,
-      lanUrl,
-      lanPairToken: token,
-      pairingUri,
       googleDriveConnected: Boolean(tokens?.accessToken),
       googleDriveEmail: tokens?.email ?? null,
       googleDriveClientId: clientId,
+      googleDriveHasSecret: hasSecret,
       lastSyncAt: this.chronoDb.getSetting('lastDeviceSyncAt'),
       devices: this.chronoDb.listDevices(),
     };
@@ -158,194 +125,149 @@ export class SyncService {
 
   public updateConfig(patch: {
     googleDriveClientId?: string;
+    googleDriveClientSecret?: string;
     pcDeviceName?: string;
-    lanEnabled?: boolean;
   }): SyncStatus {
     if (patch.googleDriveClientId !== undefined) {
       this.chronoDb.setSetting('googleDriveClientId', patch.googleDriveClientId.trim());
     }
+    if (patch.googleDriveClientSecret !== undefined) {
+      const secret = patch.googleDriveClientSecret.trim();
+      if (secret) {
+        this.chronoDb.setSecret('googleDriveClientSecret', secret);
+      } else {
+        this.chronoDb.deleteSetting('googleDriveClientSecret');
+      }
+    }
     if (patch.pcDeviceName !== undefined && patch.pcDeviceName.trim()) {
       this.chronoDb.setSetting('pcDeviceName', patch.pcDeviceName.trim());
-    }
-    if (patch.lanEnabled !== undefined) {
-      this.chronoDb.setSetting('lanSyncEnabled', patch.lanEnabled ? 'true' : 'false');
-      if (patch.lanEnabled) this.startLanServer();
-      else this.stopLanServer();
     }
     return this.getStatus();
   }
 
-  // ---- Direct Wi-Fi LAN Sync Server ----
-
-  public startLanServer(): void {
-    if (this.lanServer) return;
-    const server = http.createServer((req, res) => {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      const authHeader = req.headers.authorization || '';
-      const expected = `Bearer ${this.getPairToken()}`;
-      if (authHeader !== expected) {
-        res.statusCode = 401;
-        res.end(JSON.stringify({ ok: false, error: 'Unauthorized pair token' }));
-        return;
-      }
-
-      if (req.method === 'GET' && req.url === '/api/sync/ping') {
-        res.statusCode = 200;
-        res.end(
-          JSON.stringify({
-            ok: true,
-            deviceId: 'pc-local',
-            pcName: this.getPcName(),
-            version: 1,
-          })
-        );
-        return;
-      }
-
-      if (req.method === 'POST' && req.url === '/api/sync/exchange') {
-        const chunks: Buffer[] = [];
-        let size = 0;
-        req.on('data', (chunk: Buffer) => {
-          size += chunk.length;
-          if (size <= 20 * 1024 * 1024) chunks.push(chunk);
-        });
-        req.on('end', () => {
-          try {
-            const payload = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as {
-              tagsRules?: TagsRulesBundle;
-              bundles?: DeviceDayBundle[];
-            };
-            if (payload.tagsRules?.version === 1) {
-              this.chronoDb.importTagsRulesBundle(payload.tagsRules);
-            }
-            let imported = 0;
-            for (const b of payload.bundles ?? []) {
-              imported += this.chronoDb.importDeviceDayBundle(b);
-            }
-            const nowIso = new Date().toISOString();
-            this.chronoDb.setSetting('lastDeviceSyncAt', nowIso);
-            this.onDataSynced?.();
-
-            const response = {
-              ok: true,
-              imported,
-              tagsRules: this.chronoDb.exportTagsRulesBundle(),
-              bundles: this.chronoDb.exportLocalDayBundles(30, this.getPcName()),
-            };
-            res.statusCode = 200;
-            res.end(JSON.stringify(response));
-          } catch (err) {
-            res.statusCode = 400;
-            res.end(
-              JSON.stringify({
-                ok: false,
-                error: err instanceof Error ? err.message : String(err),
-              })
-            );
-          }
-        });
-        return;
-      }
-
-      res.statusCode = 404;
-      res.end(JSON.stringify({ ok: false, error: 'Not found' }));
-    });
-
-    server.on('error', () => {
-      this.lanServer = null;
-    });
-    server.listen(DEFAULT_LAN_PORT, '0.0.0.0');
-    this.lanServer = server;
-  }
-
-  public stopLanServer(): void {
-    if (this.lanServer) {
-      try {
-        this.lanServer.close();
-      } catch {
-        // ignore
-      }
-      this.lanServer = null;
-    }
-  }
-
   // ---- Google Drive OAuth 2.0 PKCE + REST API v3 ----
 
-  public async connectGoogleDrive(clientIdInput?: string): Promise<{ ok: boolean; status?: SyncStatus; error?: string }> {
+  public async connectGoogleDrive(
+    clientIdInput?: string,
+    clientSecretInput?: string
+  ): Promise<{ ok: boolean; status?: SyncStatus; error?: string }> {
     const clientId = (clientIdInput ?? this.chronoDb.getSetting('googleDriveClientId') ?? '').trim();
     if (!clientId) {
       return { ok: false, error: 'Enter your Google OAuth Client ID first.' };
     }
     this.chronoDb.setSetting('googleDriveClientId', clientId);
 
+    if (clientSecretInput !== undefined && clientSecretInput.trim()) {
+      this.chronoDb.setSecret('googleDriveClientSecret', clientSecretInput.trim());
+    }
+    const clientSecret = this.getGoogleClientSecret();
+
+    // Cleanly close any previous pending OAuth server before binding
+    if (this.activeOAuthServer) {
+      try {
+        this.activeOAuthServer.close();
+      } catch {
+        // ignore
+      }
+      this.activeOAuthServer = null;
+    }
+
     const verifier = base64Url(crypto.randomBytes(48));
     const challenge = base64Url(crypto.createHash('sha256').update(verifier).digest());
     const state = base64Url(crypto.randomBytes(16));
 
-    const code = await new Promise<string>((resolve, reject) => {
-      const server = http.createServer((req, res) => {
-        try {
-          const u = new URL(req.url || '/', `http://127.0.0.1:${GOOGLE_OAUTH_PORT}`);
-          if (u.pathname !== '/oauth/google') {
-            res.statusCode = 404;
-            res.end('Not found');
-            return;
+    let code: string;
+    try {
+      code = await new Promise<string>((resolve, reject) => {
+        const server = http.createServer((req, res) => {
+          try {
+            const u = new URL(req.url || '/', `http://127.0.0.1:${GOOGLE_OAUTH_PORT}`);
+            if (u.pathname !== '/oauth/google') {
+              res.statusCode = 204;
+              res.end();
+              return;
+            }
+            const c = u.searchParams.get('code');
+            const st = u.searchParams.get('state');
+            const err = u.searchParams.get('error');
+            const html = `<!doctype html><html><body style="background:#09090d;color:#f4f4f5;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2 style="color:#818cf8">ChronoLens Google Drive</h2><p>${
+              c ? 'Connected! You can close this tab and return to ChronoLens.' : 'Sign-in cancelled.'
+            }</p></div></body></html>`;
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Content-Length', Buffer.byteLength(html));
+            res.setHeader('Connection', 'close');
+            res.end(html);
+            server.close();
+            if (err || !c) reject(new Error(err || 'Sign-in cancelled'));
+            else if (st !== state) reject(new Error('OAuth state mismatch'));
+            else resolve(c);
+          } catch (e) {
+            server.close();
+            reject(e);
           }
-          const c = u.searchParams.get('code');
-          const st = u.searchParams.get('state');
-          const err = u.searchParams.get('error');
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          res.end(
-            `<!doctype html><html><body style="background:#09090d;color:#f4f4f5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2 style="color:#818cf8">ChronoLens Google Drive</h2><p>${
-              c ? 'Connected! You can close this tab.' : 'Sign-in cancelled.'
-            }</p></div></body></html>`
-          );
-          server.close();
-          if (err || !c) reject(new Error(err || 'Sign-in cancelled'));
-          else if (st !== state) reject(new Error('OAuth state mismatch'));
-          else resolve(c);
-        } catch (e) {
-          server.close();
-          reject(e);
-        }
-      });
-
-      const timer = setTimeout(() => {
-        server.close();
-        reject(new Error('Google sign-in timed out'));
-      }, 180_000);
-
-      server.on('close', () => clearTimeout(timer));
-      server.on('error', (e) => reject(e));
-      server.listen(GOOGLE_OAUTH_PORT, '127.0.0.1', () => {
-        const params = new URLSearchParams({
-          client_id: clientId,
-          redirect_uri: GOOGLE_REDIRECT_URI,
-          response_type: 'code',
-          scope: DRIVE_SCOPE,
-          access_type: 'offline',
-          prompt: 'consent',
-          code_challenge: challenge,
-          code_challenge_method: 'S256',
-          state,
         });
-        void shell.openExternal(`${GOOGLE_AUTH_URL}?${params.toString()}`);
+
+        this.activeOAuthServer = server;
+        const timer = setTimeout(() => {
+          server.close();
+          reject(new Error('Google sign-in timed out'));
+        }, 180_000);
+
+        server.on('close', () => {
+          clearTimeout(timer);
+          if (this.activeOAuthServer === server) {
+            this.activeOAuthServer = null;
+          }
+        });
+        server.on('error', (e) => reject(e));
+        server.listen(GOOGLE_OAUTH_PORT, '127.0.0.1', () => {
+          const params = new URLSearchParams({
+            client_id: clientId,
+            redirect_uri: GOOGLE_REDIRECT_URI,
+            response_type: 'code',
+            scope: DRIVE_SCOPE,
+            access_type: 'offline',
+            prompt: 'consent',
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            state,
+          });
+          void shell.openExternal(`${GOOGLE_AUTH_URL}?${params.toString()}`);
+        });
       });
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const tokenParams = new URLSearchParams({
+      client_id: clientId,
+      code,
+      code_verifier: verifier,
+      grant_type: 'authorization_code',
+      redirect_uri: GOOGLE_REDIRECT_URI,
     });
+    if (clientSecret) {
+      tokenParams.set('client_secret', clientSecret);
+    }
 
     const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: clientId,
-        code,
-        code_verifier: verifier,
-        grant_type: 'authorization_code',
-        redirect_uri: GOOGLE_REDIRECT_URI,
-      }).toString(),
+      body: tokenParams.toString(),
     });
     if (!tokenRes.ok) {
-      return { ok: false, error: `Google token exchange failed (${tokenRes.status})` };
+      const errBody = await tokenRes.text().catch(() => '');
+      if (errBody.includes('client_secret is missing')) {
+        return {
+          ok: false,
+          error:
+            'Google requires your Client Secret (GOCSPX-...) for Desktop app OAuth keys. Paste Client Secret from Google Cloud Console and try again.',
+        };
+      }
+      return {
+        ok: false,
+        error: `Google token exchange failed (${tokenRes.status}): ${errBody.slice(0, 160)}`,
+      };
     }
     const tokenJson = (await tokenRes.json()) as {
       access_token: string;
@@ -386,14 +308,19 @@ export class SyncService {
     if (Date.now() < tokens.expiresAt - 60_000) return tokens.accessToken;
     if (!tokens.refreshToken) throw new Error('Google Drive session expired — reconnect');
     const clientId = (this.chronoDb.getSetting('googleDriveClientId') || '').trim();
+    const clientSecret = this.getGoogleClientSecret();
+    const refreshParams = new URLSearchParams({
+      client_id: clientId,
+      refresh_token: tokens.refreshToken,
+      grant_type: 'refresh_token',
+    });
+    if (clientSecret) {
+      refreshParams.set('client_secret', clientSecret);
+    }
     const res = await fetch(GOOGLE_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        client_id: clientId,
-        refresh_token: tokens.refreshToken,
-        grant_type: 'refresh_token',
-      }).toString(),
+      body: refreshParams.toString(),
     });
     if (!res.ok) throw new Error(`Google token refresh failed (${res.status})`);
     const parsed = (await res.json()) as { access_token: string; expires_in?: number };

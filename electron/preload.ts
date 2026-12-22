@@ -114,10 +114,11 @@ export interface ChronoLensApi {
   onUpdateProgress: (cb: (p: UpdateProgressEvent) => void) => () => void;
 
   getSyncStatus: () => Promise<SyncStatus>;
-  updateSyncConfig: (patch: { googleDriveClientId?: string; pcDeviceName?: string; lanEnabled?: boolean }) => Promise<SyncStatus>;
-  connectGoogleDrive: (clientId?: string) => Promise<{ ok: boolean; status?: SyncStatus; error?: string }>;
+  updateSyncConfig: (patch: { googleDriveClientId?: string; googleDriveClientSecret?: string; pcDeviceName?: string }) => Promise<SyncStatus>;
+  connectGoogleDrive: (clientId?: string, clientSecret?: string) => Promise<{ ok: boolean; status?: SyncStatus; error?: string }>;
   disconnectGoogleDrive: () => Promise<SyncStatus>;
   runGoogleDriveSync: () => Promise<SyncResult>;
+  openGoogleConsole: () => Promise<void>;
   onSyncUpdated: (cb: (status: SyncStatus) => void) => () => void;
 }
 
@@ -221,9 +222,11 @@ const api: ChronoLensApi = {
 
   getSyncStatus: () => ipcRenderer.invoke('sync:getStatus'),
   updateSyncConfig: (patch) => ipcRenderer.invoke('sync:updateConfig', patch),
-  connectGoogleDrive: (clientId) => ipcRenderer.invoke('sync:connectGoogleDrive', clientId),
+  connectGoogleDrive: (clientId, clientSecret) =>
+    ipcRenderer.invoke('sync:connectGoogleDrive', clientId, clientSecret),
   disconnectGoogleDrive: () => ipcRenderer.invoke('sync:disconnectGoogleDrive'),
   runGoogleDriveSync: () => ipcRenderer.invoke('sync:runGoogleDrive'),
+  openGoogleConsole: () => ipcRenderer.invoke('sync:openGoogleConsole'),
   onSyncUpdated: (cb) => {
     const listener = (_e: unknown, s: SyncStatus) => cb(s);
     ipcRenderer.on('sync:updated', listener);

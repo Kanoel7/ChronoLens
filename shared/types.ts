@@ -413,14 +413,10 @@ export interface TagsRulesBundle {
 export interface SyncStatus {
   pcDeviceId: string;
   pcDeviceName: string;
-  lanEnabled: boolean;
-  lanPort: number;
-  lanUrl: string | null;
-  lanPairToken: string;
-  pairingUri: string | null;
   googleDriveConnected: boolean;
   googleDriveEmail: string | null;
   googleDriveClientId: string;
+  googleDriveHasSecret: boolean;
   lastSyncAt: string | null;
   devices: DeviceInfo[];
 }

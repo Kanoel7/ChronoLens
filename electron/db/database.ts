@@ -65,7 +65,7 @@ const OPEN_INTERVAL_FLUSH_MS = 10_000;
 /** A longer silence than this (sleep, restart) starts a new interval. */
 const TICK_GAP_LIMIT_MS = 15_000;
 
-const SECRET_KEYS = ['openaiOAuthTokens', 'aiApiKey', 'googleDriveTokens'] as const;
+const SECRET_KEYS = ['openaiOAuthTokens', 'aiApiKey', 'googleDriveTokens', 'googleDriveClientSecret'] as const;
 export type SecretKey = (typeof SECRET_KEYS)[number];
 
 /** Encrypts secrets at rest. Injected by the main process (Windows DPAPI via safeStorage). */

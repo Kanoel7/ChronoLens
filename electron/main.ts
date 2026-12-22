@@ -484,14 +484,21 @@ function registerIpcHandlers(): void {
     return trackerManager.getStatus();
   });
 
-  // Multi-Device Sync (Google Drive + Direct Wi-Fi LAN)
+  // Multi-Device Sync (Google Drive)
   handle('sync:getStatus', () => syncService.getStatus());
-  handle('sync:updateConfig', (_e, patch: { googleDriveClientId?: string; pcDeviceName?: string; lanEnabled?: boolean }) =>
-    syncService.updateConfig(patch)
+  handle(
+    'sync:updateConfig',
+    (_e, patch: { googleDriveClientId?: string; googleDriveClientSecret?: string; pcDeviceName?: string }) =>
+      syncService.updateConfig(patch)
   );
-  handle('sync:connectGoogleDrive', (_e, clientId?: string) => syncService.connectGoogleDrive(clientId));
+  handle('sync:connectGoogleDrive', (_e, clientId?: string, clientSecret?: string) =>
+    syncService.connectGoogleDrive(clientId, clientSecret)
+  );
   handle('sync:disconnectGoogleDrive', () => syncService.disconnectGoogleDrive());
   handle('sync:runGoogleDrive', () => syncService.syncGoogleDrive());
+  handle('sync:openGoogleConsole', async () => {
+    await shell.openExternal('https://console.cloud.google.com/apis/credentials');
+  });
 
   // Auto-Updater (GitHub Releases)
   handle('updates:check', () => updateService.checkForUpdates());
