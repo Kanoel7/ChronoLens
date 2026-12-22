@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — ChronoLens</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #09090d;
+      --card: rgba(255, 255, 255, 0.04);
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #f4f4f5;
+      --muted: #a1a1aa;
+      --accent: #818cf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 44px 24px 72px;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1 { font-size: 32px; margin: 16px 0 8px; }
+    h2 { font-size: 19px; margin: 28px 0 10px; color: #e4e4e7; }
+    p, li { color: #d4d4d8; font-size: 15px; }
+    .meta { color: var(--muted); font-size: 13px; margin-bottom: 28px; }
+    .box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 20px;
+      margin: 16px 0;
+    }
+    code {
+      background: rgba(255,255,255,0.08);
+      padding: 2px 6px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <a href="./">← Back to ChronoLens</a>
+    <h1>Privacy Policy</h1>
+    <div class="meta">Last updated: December 22, 2026 · Applies to ChronoLens (Windows) and ChronoLens Android</div>
+
+    <p>
+      ChronoLens is an open-source, local-first time-tracking application for Windows and Android.
+      Your privacy is fundamental to how ChronoLens is built: we do not operate user-data servers,
+      we do not collect analytics or telemetry, and we never sell or share your personal data.
+    </p>
+
+    <h2>1. Data Stored Locally on Your Devices</h2>
+    <p>
+      ChronoLens stores your activity timeline (application names, window titles on Windows, active/away
+      intervals, custom tags, auto-tag rules, and statistics) in a local SQLite database directly on your
+      Windows PC and/or Android phone. You retain full ownership and control over these local files.
+    </p>
+
+    <h2>2. Google User Data &amp; Google Drive Sync (Optional)</h2>
+    <p>
+      If you choose to enable <strong>Google Drive Sync</strong> to synchronize your Windows PC and
+      Android phone, ChronoLens requests access to the following minimal Google OAuth scopes:
+    </p>
+    <ul>
+      <li><code>https://www.googleapis.com/auth/drive.file</code> — allows ChronoLens to create, read, update, and delete <strong>only the files and folder (<code>ChronoLens/</code>) that ChronoLens itself creates</strong> in your personal Google Drive. ChronoLens cannot access, list, read, or modify any other files in your Google Drive.</li>
+      <li><code>openid</code> and <code>email</code> — used solely to display which Google account is currently connected inside the app settings.</li>
+    </ul>
+    <p>
+      When sync runs, ChronoLens transfers your daily activity bundles (JSON files) and tag/rule definitions
+      directly over HTTPS between your devices and your personal Google Drive <code>ChronoLens/</code> folder.
+      No developer-hosted database ever receives or stores your activity data or Google Drive files.
+    </p>
+
+    <div class="box">
+      <strong>Google API Services User Data Policy — Limited Use Disclosure:</strong><br />
+      ChronoLens's use and transfer of information received from Google APIs to any other app will adhere
+      to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+      including the Limited Use requirements. Specifically, ChronoLens does not use Google user data for
+      advertising, does not sell or transfer Google user data to third parties, and does not use Google
+      Workspace / Google Drive API data to develop, improve, or train generalized AI or machine learning models.
+    </div>
+
+    <h2>3. Optional AI Features</h2>
+    <p>
+      ChronoLens offers optional AI Auto-Tagging and AI Period Recaps. These features are disabled unless
+      you explicitly connect your own API key or ChatGPT account. When you manually trigger an AI feature,
+      only the selected day's or period's summarized activity data is sent directly from your device to
+      your chosen AI provider. Google Drive sync files and Google account data are never sent to AI providers.
+    </p>
+
+    <h2>4. Data Storage, Security &amp; Retention</h2>
+    <ul>
+      <li>On Windows, OAuth tokens are encrypted at rest using Windows Data Protection API (DPAPI).</li>
+      <li>On Android, activity data is stored in the app's private sandboxed SQLite database.</li>
+      <li>Sync files remain in your personal Google Drive <code>ChronoLens/</code> folder for as long as you keep them.</li>
+    </ul>
+
+    <h2>5. Deleting Your Data &amp; Revoking Access</h2>
+    <p>You can disconnect and delete all synchronized data at any time:</p>
+    <ul>
+      <li>Click <strong>Disconnect / Выйти</strong> inside ChronoLens Sync Settings to clear local OAuth tokens.</li>
+      <li>Delete the <code>ChronoLens</code> folder directly in your Google Drive to remove all cloud sync files.</li>
+      <li>Revoke ChronoLens's access permanently at <a href="https://myaccount.google.com/permissions">Google Account Permissions</a>.</li>
+      <li>Uninstall ChronoLens to remove local application data.</li>
+    </ul>
+
+    <h2>6. Contact</h2>
+    <p>
+      For questions or privacy requests regarding ChronoLens, please open an issue on GitHub at
+      <a href="https://github.com/Kanoel7/ChronoLens/issues">github.com/Kanoel7/ChronoLens/issues</a>.
+    </p>
+  </div>
+</body>
+</html>
