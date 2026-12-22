@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { BarChart2, Calendar, Check, Eye, TrendingUp } from 'lucide-react';
-import type { AnalyticsSource, StatsData, StatsGroupBy } from '../../shared/types';
+import type { AnalyticsSource, DeviceFilter, StatsData, StatsGroupBy } from '../../shared/types';
 import { formatDateStr, hexToRgba } from '../lib/format';
 
 type ChartMode = 'line' | 'bars';
@@ -98,7 +98,7 @@ function buildSmoothPath(points: Array<{ x: number; y: number }>): string {
   return d;
 }
 
-export const StatisticsView: React.FC = () => {
+export const StatisticsView: React.FC<{ deviceFilter?: DeviceFilter }> = ({ deviceFilter = 'all' }) => {
   const initial = useMemo(() => computePresetRange('this-month'), []);
   const [preset, setPreset] = useState<PresetId>('this-month');
   const [fromDate, setFromDate] = useState(initial.fromDate);
@@ -120,7 +120,7 @@ export const StatisticsView: React.FC = () => {
     let cancelled = false;
     setLoading(true);
     window.chronolens
-      .getTagStatistics({ fromDate, toDate, groupBy, source })
+      .getTagStatistics({ fromDate, toDate, groupBy, source, deviceFilter })
       .then((res) => {
         if (cancelled) return;
         setData(res);
@@ -143,7 +143,7 @@ export const StatisticsView: React.FC = () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fromDate, toDate, groupBy, source]);
+  }, [fromDate, toDate, groupBy, source, deviceFilter]);
 
   const applyPreset = (id: PresetId) => {
     const r = computePresetRange(id);

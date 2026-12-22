@@ -8,6 +8,10 @@ import {
   DaySummaryApp,
   DaySummaryTag,
   DayTimelineData,
+  DeviceDayBundle,
+  DeviceFilter,
+  DeviceInfo,
+  DevicePlatform,
   FocusTrendPoint,
   HourlyProfileSlot,
   InsightsData,
@@ -15,8 +19,10 @@ import {
   SearchResult,
   StatsData,
   StatsQuery,
+  SyncActivityRecord,
   TagDefinition,
   TagRule,
+  TagsRulesBundle,
   TimelineTrack,
 } from '../../shared/types';
 import { loadBootstrapConfig, saveBootstrapConfig } from './bootstrap';
@@ -58,7 +64,7 @@ const OPEN_INTERVAL_FLUSH_MS = 10_000;
 /** A longer silence than this (sleep, restart) starts a new interval. */
 const TICK_GAP_LIMIT_MS = 15_000;
 
-const SECRET_KEYS = ['openaiOAuthTokens', 'aiApiKey'] as const;
+const SECRET_KEYS = ['openaiOAuthTokens', 'aiApiKey', 'googleDriveTokens'] as const;
 export type SecretKey = (typeof SECRET_KEYS)[number];
 
 /** Encrypts secrets at rest. Injected by the main process (Windows DPAPI via safeStorage). */
@@ -405,6 +411,22 @@ export class ChronoDatabase {
           CREATE INDEX IF NOT EXISTS idx_activities_long ON activities(track, start_ts)
             WHERE (end_ts - start_ts) > ${LONG_INTERVAL_MS};
           DROP INDEX IF EXISTS idx_activities_end;
+        `,
+      },
+      {
+        version: 3,
+        name: 'device_sync_support',
+        sql: `
+          ALTER TABLE activities ADD COLUMN device_id TEXT NOT NULL DEFAULT 'pc-local';
+          CREATE INDEX IF NOT EXISTS idx_activities_device_time ON activities(device_id, start_ts);
+          CREATE TABLE IF NOT EXISTS devices (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            platform TEXT NOT NULL DEFAULT 'windows',
+            last_sync_at TEXT
+          );
+          INSERT OR IGNORE INTO devices (id, name, platform, last_sync_at)
+            VALUES ('pc-local', 'Windows PC', 'windows', datetime('now'));
         `,
       },
     ];
@@ -971,6 +993,7 @@ export class ChronoDatabase {
     if (clipEnd !== undefined) endTs = Math.min(endTs, clipEnd);
     return {
       id: Number(r.id),
+      deviceId: r.device_id !== undefined && r.device_id !== null ? String(r.device_id) : 'pc-local',
       track: r.track as TimelineTrack,
       startTs,
       endTs,
@@ -1021,13 +1044,21 @@ export class ChronoDatabase {
     }
   }
 
-  public getDayTimeline(dateStr: string): DayTimelineData {
+  private deviceSqlCondition(deviceFilter?: DeviceFilter): string {
+    if (!deviceFilter || deviceFilter === 'all') return '';
+    if (deviceFilter === 'pc') return "device_id = 'pc-local'";
+    return "device_id != 'pc-local'";
+  }
+
+  public getDayTimeline(dateStr: string, deviceFilter: DeviceFilter = 'all'): DayTimelineData {
     const { dayStartTs, dayEndTs } = getDayBounds(dateStr);
+    const devCond = this.deviceSqlCondition(deviceFilter);
     const rows = this.overlapping(
-      'id, track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, ai_confidence, is_ai_unreviewed',
+      'id, device_id, track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, ai_confidence, is_ai_unreviewed',
       null,
       dayStartTs,
-      dayEndTs
+      dayEndTs,
+      devCond
     );
 
     const usage: ActivityInterval[] = [];
@@ -1120,13 +1151,18 @@ export class ChronoDatabase {
 
   // ---- Smart Insights (Average Day Profile by Hour + Focus Trends) ----
 
-  public getInsights(rangeDays: number, source: AnalyticsSource = 'tag'): InsightsData {
+  public getInsights(
+    rangeDays: number,
+    source: AnalyticsSource = 'tag',
+    deviceFilter: DeviceFilter = 'all'
+  ): InsightsData {
     const now = new Date();
     const toDate = formatLocalDate(now.getTime());
     const startD = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (rangeDays - 1), 0, 0, 0, 0);
     const fromDate = formatLocalDate(startD.getTime());
     const fromTs = startD.getTime();
     const toTs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime() + 1;
+    const devCond = this.deviceSqlCondition(deviceFilter);
 
     // 1. Primary track intervals (either 'tag' or 'app') for Hourly Average Profile + Distribution + Deep Work
     const primaryTrack = source === 'app' ? 'app' : 'tag';
@@ -1134,7 +1170,8 @@ export class ChronoDatabase {
       'start_ts, end_ts, name, color, tag_id, is_ai_unreviewed',
       primaryTrack,
       fromTs,
-      toTs
+      toTs,
+      devCond
     );
     const dayOf = createDayLookup();
 
@@ -1200,7 +1237,8 @@ export class ChronoDatabase {
     }
 
     // 2. Usage intervals for active hours per day & per hour
-    const usageRows = this.overlapping('start_ts, end_ts', 'usage', fromTs, toTs, "LOWER(name) = 'active'");
+    const usageExtra = devCond ? `LOWER(name) = 'active' AND ${devCond}` : "LOWER(name) = 'active'";
+    const usageRows = this.overlapping('start_ts, end_ts', 'usage', fromTs, toTs, usageExtra);
 
     const dailyActiveSec = new Map<string, number>();
     const activeDays = new Set<string>();
@@ -1224,7 +1262,7 @@ export class ChronoDatabase {
     }
 
     // 3. App intervals for top apps & context switching rate
-    const appRows = this.overlapping('start_ts, end_ts, name, process_name, color', 'app', fromTs, toTs);
+    const appRows = this.overlapping('start_ts, end_ts, name, process_name, color', 'app', fromTs, toTs, devCond);
 
     const appTotals = new Map<string, DaySummaryApp>();
     const dailySwitches = new Map<string, number>();
@@ -1384,6 +1422,10 @@ export class ChronoDatabase {
       conditions.push('tag_id = ?');
       params.push(q.tagId);
     }
+    const devCond = this.deviceSqlCondition(q.deviceFilter);
+    if (devCond) {
+      conditions.push(devCond);
+    }
     if (q.query && q.query.trim()) {
       const ors: string[] = [];
       const { patterns, escaped } = likePatterns(q.query.trim());
@@ -1522,7 +1564,8 @@ export class ChronoDatabase {
     }
 
     const statsTrack = q.source === 'app' ? 'app' : 'tag';
-    const rows = this.overlapping('start_ts, end_ts, name, color', statsTrack, fromTs, toTs);
+    const devCond = this.deviceSqlCondition(q.deviceFilter);
+    const rows = this.overlapping('start_ts, end_ts, name, color', statsTrack, fromTs, toTs, devCond);
     const dayOf = createDayLookup();
     let bucketDay = '';
     let bucketIdx: number | undefined;
@@ -1778,5 +1821,179 @@ export class ChronoDatabase {
     const digestText = lines.join('\n');
     const estimatedTokens = Math.ceil(digestText.length / 4);
     return { granularity, digestText, estimatedTokens, hasData: true };
+  }
+
+  // ---- Multi-Device Sync Storage Helpers ----
+
+  public listDevices(): DeviceInfo[] {
+    return this.db
+      .prepare('SELECT id, name, platform, last_sync_at FROM devices ORDER BY id ASC')
+      .all()
+      .map((r) => ({
+        id: String(r.id),
+        name: String(r.name),
+        platform: String(r.platform) as DevicePlatform,
+        lastSyncAt: r.last_sync_at !== null ? String(r.last_sync_at) : null,
+      }));
+  }
+
+  public upsertDevice(device: DeviceInfo): void {
+    this.db
+      .prepare(
+        `INSERT INTO devices (id, name, platform, last_sync_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, platform = excluded.platform, last_sync_at = excluded.last_sync_at`
+      )
+      .run(device.id, device.name, device.platform, device.lastSyncAt);
+  }
+
+  public exportTagsRulesBundle(): TagsRulesBundle {
+    const tags = this.listTags();
+    const rules = this.listTagRules();
+    const tagById = new Map(tags.map((t) => [t.id, t.name]));
+    return {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      tags: tags.map((t) => ({ name: t.name, color: t.color, isArchived: t.isArchived })),
+      rules: rules
+        .map((r) => ({
+          name: r.name,
+          tagName: r.tagName || tagById.get(r.tagId) || '',
+          matchApp: r.matchApp,
+          matchTitle: r.matchTitle,
+          matchUrl: r.matchUrl,
+          priority: r.priority,
+          enabled: r.enabled,
+        }))
+        .filter((r) => r.tagName.length > 0),
+    };
+  }
+
+  public importTagsRulesBundle(bundle: TagsRulesBundle): void {
+    for (const t of bundle.tags ?? []) {
+      if (!t.name) continue;
+      this.ensureTag(t.name, t.color);
+    }
+    const existingTags = new Map(this.listTags().map((t) => [t.name.toLowerCase(), t]));
+    const existingRules = new Set(this.listTagRules().map((r) => r.name.toLowerCase()));
+    for (const r of bundle.rules ?? []) {
+      const tag = existingTags.get((r.tagName || '').toLowerCase());
+      if (!tag) continue;
+      if (existingRules.has(r.name.toLowerCase())) continue;
+      this.saveTagRule({
+        name: r.name,
+        tagId: tag.id,
+        matchApp: r.matchApp,
+        matchTitle: r.matchTitle,
+        matchUrl: r.matchUrl,
+        priority: r.priority,
+        enabled: r.enabled,
+      });
+    }
+  }
+
+  public exportLocalDayBundles(days = 30, pcDeviceName = os.hostname() || 'Windows PC'): DeviceDayBundle[] {
+    this.flushOpenIntervals();
+    const tagsById = new Map(this.listTags().map((t) => [t.id, t.name]));
+    const now = new Date();
+    const bundles: DeviceDayBundle[] = [];
+
+    for (let offset = days - 1; offset >= 0; offset--) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
+      const dateStr = formatLocalDate(d.getTime());
+      const { dayStartTs, dayEndTs } = getDayBounds(dateStr);
+      const rows = this.overlapping(
+        'track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, ai_confidence, is_ai_unreviewed',
+        null,
+        dayStartTs,
+        dayEndTs,
+        "device_id = 'pc-local'"
+      );
+      const activities: SyncActivityRecord[] = [];
+      for (const r of rows) {
+        const s = Math.max(Number(r.start_ts), dayStartTs);
+        const e = Math.min(Number(r.end_ts), dayEndTs);
+        if (e <= s) continue;
+        const track = r.track as TimelineTrack;
+        if (track === 'document') continue; // keep sync payloads lean & fast for mobile
+        const tid = r.tag_id !== null ? Number(r.tag_id) : null;
+        activities.push({
+          track,
+          startTs: s,
+          endTs: e,
+          name: String(r.name),
+          detail: r.detail !== null ? String(r.detail).slice(0, 140) : null,
+          processName: r.process_name !== null ? String(r.process_name) : null,
+          color: r.color !== null ? String(r.color) : null,
+          tagName: tid ? tagsById.get(tid) ?? null : track === 'tag' ? String(r.name) : null,
+          source: r.source as SyncActivityRecord['source'],
+          aiConfidence: r.ai_confidence !== null ? Number(r.ai_confidence) : null,
+          isAiUnreviewed: Boolean(r.is_ai_unreviewed),
+        });
+      }
+      if (activities.length > 0) {
+        bundles.push({
+          version: 1,
+          deviceId: 'pc-local',
+          deviceName: pcDeviceName,
+          platform: 'windows',
+          date: dateStr,
+          exportedAt: new Date().toISOString(),
+          activities,
+        });
+      }
+    }
+    return bundles;
+  }
+
+  public importDeviceDayBundle(bundle: DeviceDayBundle): number {
+    if (!bundle || bundle.version !== 1 || !bundle.deviceId || bundle.deviceId === 'pc-local') {
+      return 0;
+    }
+    const { dayStartTs, dayEndTs } = getDayBounds(bundle.date);
+    const tagByName = new Map(this.listTags().map((t) => [t.name.toLowerCase(), t]));
+    let imported = 0;
+
+    this.transaction(() => {
+      this.upsertDevice({
+        id: bundle.deviceId,
+        name: bundle.deviceName || bundle.deviceId,
+        platform: bundle.platform || 'android',
+        lastSyncAt: bundle.exportedAt || new Date().toISOString(),
+      });
+
+      this.db
+        .prepare('DELETE FROM activities WHERE device_id = ? AND end_ts > ? AND start_ts < ?')
+        .run(bundle.deviceId, dayStartTs, dayEndTs);
+
+      const insertStmt = this.db.prepare(
+        `INSERT OR REPLACE INTO activities
+          (device_id, track, start_ts, end_ts, name, detail, process_name, color, tag_id, source, source_key, ai_confidence, is_ai_unreviewed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (let i = 0; i < (bundle.activities ?? []).length; i++) {
+        const a = bundle.activities[i];
+        if (!a || a.endTs <= a.startTs) continue;
+        const matched = a.tagName ? tagByName.get(a.tagName.toLowerCase()) : undefined;
+        insertStmt.run(
+          bundle.deviceId,
+          a.track,
+          a.startTs,
+          a.endTs,
+          a.name,
+          a.detail ?? null,
+          a.processName ?? null,
+          a.color ?? matched?.color ?? hashColor(a.name),
+          matched?.id ?? null,
+          a.source || 'tracker',
+          `sync:${bundle.deviceId}:${a.track}:${a.startTs}:${i}`,
+          a.aiConfidence ?? null,
+          a.isAiUnreviewed ? 1 : 0
+        );
+        imported++;
+      }
+    });
+
+    return imported;
   }
 }

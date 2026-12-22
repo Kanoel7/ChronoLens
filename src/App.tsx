@@ -4,9 +4,11 @@ import {
   BarChart3,
   Clock,
   Minus,
+  Monitor,
   Power,
   Search,
   Settings,
+  Smartphone,
   Square,
   Tag,
   TrendingUp,
@@ -17,6 +19,7 @@ import type {
   AnalyticsSource,
   AwayReturnEvent,
   DayTimelineData,
+  DeviceFilter,
   InsightsData,
   TagDefinition,
   TagRule,
@@ -42,6 +45,7 @@ type NavTab = 'timeline' | 'statistics' | 'insights' | 'search' | 'tags' | 'sett
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('timeline');
+  const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>('all');
   const [date, setDate] = useState<string>(() => formatDateStr(new Date()));
   const [timeline, setTimeline] = useState<DayTimelineData | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
@@ -82,29 +86,29 @@ export default function App() {
   const timelineReq = useRef(0);
   const shownDate = useRef(date);
   shownDate.current = date;
-  const loadTimeline = useCallback(async (targetDate: string) => {
+  const loadTimeline = useCallback(async (targetDate: string, devFilter: DeviceFilter = deviceFilter) => {
     if (targetDate !== shownDate.current) return;
     const req = ++timelineReq.current;
     setTimelineLoading(true);
     try {
-      const data = await window.chronolens.getDayTimeline(targetDate);
+      const data = await window.chronolens.getDayTimeline(targetDate, devFilter);
       if (req === timelineReq.current) setTimeline(data);
     } finally {
       if (req === timelineReq.current) setTimelineLoading(false);
     }
-  }, []);
+  }, [deviceFilter]);
 
   const insightsReq = useRef(0);
-  const loadInsights = useCallback(async (days: number, src: AnalyticsSource) => {
+  const loadInsights = useCallback(async (days: number, src: AnalyticsSource, devFilter: DeviceFilter = deviceFilter) => {
     const req = ++insightsReq.current;
     setInsightsLoading(true);
     try {
-      const data = await window.chronolens.getInsights(days, src);
+      const data = await window.chronolens.getInsights(days, src, devFilter);
       if (req === insightsReq.current) setInsights(data);
     } finally {
       if (req === insightsReq.current) setInsightsLoading(false);
     }
-  }, []);
+  }, [deviceFilter]);
 
   useEffect(() => {
     loadTagsAndRules();
@@ -207,8 +211,30 @@ export default function App() {
           <span className="text-[10px] text-zinc-500 font-mono">v{__APP_VERSION__}</span>
         </div>
 
-        {/* Live Tracker Status Pill + Update Pill */}
+        {/* Device Switcher (All / PC / Mobile) + Live Tracker Pill + Update Pill */}
         <div className="titlebar-no-drag flex items-center gap-2">
+          <div className="flex items-center p-0.5 rounded-full bg-white/[0.04] border border-white/[0.08]">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'pc', label: 'PC', icon: <Monitor className="w-3 h-3" /> },
+                { id: 'android', label: 'Mobile', icon: <Smartphone className="w-3 h-3" /> },
+              ] as Array<{ id: DeviceFilter; label: string; icon?: React.ReactNode }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                onClick={() => setDeviceFilter(opt.id)}
+                className={`flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all ${
+                  deviceFilter === opt.id
+                    ? 'bg-indigo-500/25 text-indigo-100 border border-indigo-400/35'
+                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                }`}
+              >
+                {opt.icon}
+                {opt.label}
+              </button>
+            ))}
+          </div>
           {updateInfo?.updateAvailable && (
             <button
               onClick={() => setUpdateModalOpen(true)}
@@ -322,7 +348,7 @@ export default function App() {
           )}
 
           <Suspense fallback={null}>
-          {tab === 'statistics' && <StatisticsView />}
+          {tab === 'statistics' && <StatisticsView deviceFilter={deviceFilter} />}
 
           {tab === 'insights' && (
             <InsightsView
@@ -338,6 +364,7 @@ export default function App() {
           {tab === 'search' && (
             <SearchView
               tags={tags}
+              deviceFilter={deviceFilter}
               onJumpToDate={(dStr) => {
                 setDate(dStr);
                 setTab('timeline');

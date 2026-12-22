@@ -1,4 +1,13 @@
 export type TimelineTrack = 'tag' | 'usage' | 'app' | 'document';
+export type DevicePlatform = 'windows' | 'android' | 'ios' | 'other';
+export type DeviceFilter = 'all' | 'pc' | 'android';
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  platform: DevicePlatform;
+  lastSyncAt: string | null;
+}
 
 export interface TagDefinition {
   id: number;
@@ -11,6 +20,7 @@ export interface TagDefinition {
 
 export interface ActivityInterval {
   id: number;
+  deviceId?: string;
   track: TimelineTrack;
   startTs: number; // epoch ms (local wall clock or UTC epoch ms)
   endTs: number;   // epoch ms
@@ -107,6 +117,7 @@ export interface StatsQuery {
   toDate: string;   // YYYY-MM-DD
   groupBy: StatsGroupBy;
   source?: AnalyticsSource;
+  deviceFilter?: DeviceFilter;
 }
 
 export interface AvailableAiModel {
@@ -153,6 +164,7 @@ export interface SearchQuery {
   fromDate?: string;
   toDate?: string;
   tagId?: number | null;
+  deviceFilter?: DeviceFilter;
   limit?: number;
   offset?: number;
 }
@@ -337,4 +349,78 @@ export interface UpdateProgressEvent {
   stage: 'backup' | 'fetch' | 'install' | 'build' | 'download' | 'relaunch' | 'done' | 'error';
   message: string;
   percent: number;
+}
+
+// ---- Multi-Device Sync (Google Drive & Direct Wi-Fi LAN) ----
+
+export interface SyncActivityRecord {
+  track: TimelineTrack;
+  startTs: number;
+  endTs: number;
+  name: string;
+  detail: string | null;
+  processName: string | null;
+  color: string | null;
+  tagName: string | null;
+  source: 'tracker' | 'manictime' | 'manual' | 'ai' | 'rule';
+  aiConfidence: number | null;
+  isAiUnreviewed: boolean;
+}
+
+export interface DeviceDayBundle {
+  version: 1;
+  deviceId: string;
+  deviceName: string;
+  platform: DevicePlatform;
+  date: string;
+  exportedAt: string;
+  activities: SyncActivityRecord[];
+}
+
+export interface SyncTagRecord {
+  name: string;
+  color: string;
+  isArchived: boolean;
+}
+
+export interface SyncRuleRecord {
+  name: string;
+  tagName: string;
+  matchApp: string | null;
+  matchTitle: string | null;
+  matchUrl: string | null;
+  priority: number;
+  enabled: boolean;
+}
+
+export interface TagsRulesBundle {
+  version: 1;
+  updatedAt: string;
+  tags: SyncTagRecord[];
+  rules: SyncRuleRecord[];
+}
+
+export interface SyncStatus {
+  pcDeviceId: string;
+  pcDeviceName: string;
+  lanEnabled: boolean;
+  lanPort: number;
+  lanUrl: string | null;
+  lanPairToken: string;
+  pairingUri: string | null;
+  googleDriveConnected: boolean;
+  googleDriveEmail: string | null;
+  googleDriveClientId: string;
+  lastSyncAt: string | null;
+  devices: DeviceInfo[];
+}
+
+export interface SyncResult {
+  ok: boolean;
+  uploadedDays: number;
+  downloadedDays: number;
+  importedIntervals: number;
+  devicesFound: number;
+  syncedAt: string;
+  error?: string;
 }

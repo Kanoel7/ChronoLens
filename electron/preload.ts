@@ -11,6 +11,7 @@ import type {
   BatchAiTagRequest,
   BatchAiTagResult,
   DayTimelineData,
+  DeviceFilter,
   InsightsData,
   ManicTimeImportProgress,
   ManicTimeImportResult,
@@ -21,6 +22,8 @@ import type {
   SearchResult,
   StatsData,
   StatsQuery,
+  SyncResult,
+  SyncStatus,
   TagDefinition,
   TagRule,
   TrackerStatus,
@@ -38,8 +41,8 @@ export interface ChronoLensApi {
   windowClose: () => Promise<void>;
   appQuit: () => Promise<void>;
 
-  getDayTimeline: (dateStr: string) => Promise<DayTimelineData>;
-  getInsights: (rangeDays: number, source?: AnalyticsSource) => Promise<InsightsData>;
+  getDayTimeline: (dateStr: string, deviceFilter?: DeviceFilter) => Promise<DayTimelineData>;
+  getInsights: (rangeDays: number, source?: AnalyticsSource, deviceFilter?: DeviceFilter) => Promise<InsightsData>;
   getTagStatistics: (q: StatsQuery) => Promise<StatsData>;
   searchActivities: (q: SearchQuery) => Promise<SearchResult>;
   exportData: (opts: { format: 'csv' | 'json'; query: SearchQuery }) => Promise<{ ok: boolean; path?: string; error?: string }>;
@@ -109,6 +112,13 @@ export interface ChronoLensApi {
   openReleasePage: (url?: string) => Promise<void>;
   onUpdateAvailable: (cb: (res: UpdateCheckResult) => void) => () => void;
   onUpdateProgress: (cb: (p: UpdateProgressEvent) => void) => () => void;
+
+  getSyncStatus: () => Promise<SyncStatus>;
+  updateSyncConfig: (patch: { googleDriveClientId?: string; pcDeviceName?: string; lanEnabled?: boolean }) => Promise<SyncStatus>;
+  connectGoogleDrive: (clientId?: string) => Promise<{ ok: boolean; status?: SyncStatus; error?: string }>;
+  disconnectGoogleDrive: () => Promise<SyncStatus>;
+  runGoogleDriveSync: () => Promise<SyncResult>;
+  onSyncUpdated: (cb: (status: SyncStatus) => void) => () => void;
 }
 
 const api: ChronoLensApi = {
@@ -119,8 +129,8 @@ const api: ChronoLensApi = {
   windowClose: () => ipcRenderer.invoke('window:close'),
   appQuit: () => ipcRenderer.invoke('app:quit'),
 
-  getDayTimeline: (dateStr) => ipcRenderer.invoke('timeline:getDay', dateStr),
-  getInsights: (rangeDays, source) => ipcRenderer.invoke('insights:get', rangeDays, source),
+  getDayTimeline: (dateStr, deviceFilter) => ipcRenderer.invoke('timeline:getDay', dateStr, deviceFilter),
+  getInsights: (rangeDays, source, deviceFilter) => ipcRenderer.invoke('insights:get', rangeDays, source, deviceFilter),
   getTagStatistics: (q) => ipcRenderer.invoke('stats:getTags', q),
   searchActivities: (q) => ipcRenderer.invoke('search:query', q),
   exportData: (opts) => ipcRenderer.invoke('export:data', opts),
@@ -207,6 +217,17 @@ const api: ChronoLensApi = {
     const listener = (_e: unknown, p: UpdateProgressEvent) => cb(p);
     ipcRenderer.on('updates:progress', listener);
     return () => ipcRenderer.removeListener('updates:progress', listener);
+  },
+
+  getSyncStatus: () => ipcRenderer.invoke('sync:getStatus'),
+  updateSyncConfig: (patch) => ipcRenderer.invoke('sync:updateConfig', patch),
+  connectGoogleDrive: (clientId) => ipcRenderer.invoke('sync:connectGoogleDrive', clientId),
+  disconnectGoogleDrive: () => ipcRenderer.invoke('sync:disconnectGoogleDrive'),
+  runGoogleDriveSync: () => ipcRenderer.invoke('sync:runGoogleDrive'),
+  onSyncUpdated: (cb) => {
+    const listener = (_e: unknown, s: SyncStatus) => cb(s);
+    ipcRenderer.on('sync:updated', listener);
+    return () => ipcRenderer.removeListener('sync:updated', listener);
   },
 };
 

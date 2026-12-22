@@ -23,6 +23,7 @@ import type {
   UpdateCheckResult,
 } from '../../shared/types';
 import { formatBytes } from '../lib/format';
+import { SyncSettingsPanel } from './SyncSettingsPanel';
 
 interface SettingsViewProps {
   onDataChanged: () => Promise<void>;
@@ -715,6 +716,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataChanged, onOpe
           </div>
         </div>
       </section>
+      {/* 4.5 Mobile & Cloud Sync (Android <-> Windows) */}
+      <SyncSettingsPanel onDataChanged={onDataChanged} />
+
       {/* 5. App Updates (GitHub Releases) */}
       <section className="glass-panel rounded-2xl p-5 flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">

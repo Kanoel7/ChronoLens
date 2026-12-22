@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Search } from 'lucide-react';
-import type { SearchResult, TagDefinition, TimelineTrack } from '../../shared/types';
+import type { DeviceFilter, SearchResult, TagDefinition, TimelineTrack } from '../../shared/types';
 import { formatDuration, formatTimeWithSec } from '../lib/format';
 
 interface SearchViewProps {
   tags: TagDefinition[];
+  deviceFilter?: DeviceFilter;
   onJumpToDate: (dateStr: string) => void;
 }
 
@@ -15,7 +16,7 @@ const ALL_TRACKS: Array<{ id: TimelineTrack; label: string }> = [
   { id: 'usage', label: 'Usage' },
 ];
 
-export const SearchView: React.FC<SearchViewProps> = ({ tags, onJumpToDate }) => {
+export const SearchView: React.FC<SearchViewProps> = ({ tags, deviceFilter = 'all', onJumpToDate }) => {
   const [query, setQuery] = useState('');
   const [tracks, setTracks] = useState<TimelineTrack[]>(['tag', 'app', 'document']);
   const [fromDate, setFromDate] = useState('');
@@ -36,6 +37,7 @@ export const SearchView: React.FC<SearchViewProps> = ({ tags, onJumpToDate }) =>
         fromDate: fromDate || undefined,
         toDate: toDate || undefined,
         tagId: tagId || undefined,
+        deviceFilter,
         limit: 150,
         offset: 0,
       });
@@ -51,7 +53,7 @@ export const SearchView: React.FC<SearchViewProps> = ({ tags, onJumpToDate }) =>
     }, 180);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, tracks, fromDate, toDate, tagId]);
+  }, [query, tracks, fromDate, toDate, tagId, deviceFilter]);
 
   const toggleTrack = (id: TimelineTrack) => {
     setTracks((prev) =>

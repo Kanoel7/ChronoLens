@@ -19,6 +19,7 @@ import {
   AppSettings,
   AwayReturnEvent,
   BatchAiTagRequest,
+  DeviceFilter,
   PeriodRecapRequest,
   SearchQuery,
   StatsQuery,
@@ -32,6 +33,7 @@ import { exportActivities } from './services/exportService';
 import { importFromManicTime } from './services/manictimeImporter';
 import { OpenAIAuthService } from './services/openaiAuth';
 import { createSecretCodec } from './services/secretCodec';
+import { SyncService } from './services/syncService';
 import { resolveTrackerExePath, TrackerManager } from './services/trackerManager';
 import { UpdateService } from './services/updateService';
 
@@ -63,6 +65,7 @@ let authService: OpenAIAuthService;
 let aiTagger: AiTaggerService;
 let trackerManager: TrackerManager;
 let updateService: UpdateService;
+let syncService: SyncService;
 
 const distIndex = path.join(__dirname, '..', '..', 'dist', 'index.html');
 const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
@@ -359,9 +362,11 @@ function registerIpcHandlers(): void {
   });
 
   // Timeline, Insights & Statistics
-  handle('timeline:getDay', (_e, dateStr: string) => chronoDb.getDayTimeline(dateStr));
-  handle('insights:get', (_e, rangeDays: number, source?: AnalyticsSource) =>
-    chronoDb.getInsights(rangeDays, source ?? 'tag')
+  handle('timeline:getDay', (_e, dateStr: string, deviceFilter?: DeviceFilter) =>
+    chronoDb.getDayTimeline(dateStr, deviceFilter ?? 'all')
+  );
+  handle('insights:get', (_e, rangeDays: number, source?: AnalyticsSource, deviceFilter?: DeviceFilter) =>
+    chronoDb.getInsights(rangeDays, source ?? 'tag', deviceFilter ?? 'all')
   );
   handle('stats:getTags', (_e, q: StatsQuery) => chronoDb.getTagStatistics(q));
   handle('search:query', (_e, q: SearchQuery) => chronoDb.searchActivities(q));
@@ -479,6 +484,15 @@ function registerIpcHandlers(): void {
     return trackerManager.getStatus();
   });
 
+  // Multi-Device Sync (Google Drive + Direct Wi-Fi LAN)
+  handle('sync:getStatus', () => syncService.getStatus());
+  handle('sync:updateConfig', (_e, patch: { googleDriveClientId?: string; pcDeviceName?: string; lanEnabled?: boolean }) =>
+    syncService.updateConfig(patch)
+  );
+  handle('sync:connectGoogleDrive', (_e, clientId?: string) => syncService.connectGoogleDrive(clientId));
+  handle('sync:disconnectGoogleDrive', () => syncService.disconnectGoogleDrive());
+  handle('sync:runGoogleDrive', () => syncService.syncGoogleDrive());
+
   // Auto-Updater (GitHub Releases)
   handle('updates:check', () => updateService.checkForUpdates());
   handle('updates:getLast', () => updateService.getLastResult());
@@ -513,6 +527,9 @@ if (!gotLock) {
     backupService = new BackupService(chronoDb);
     authService = new OpenAIAuthService(chronoDb);
     aiTagger = new AiTaggerService(chronoDb, authService);
+    syncService = new SyncService(chronoDb, () => {
+      sendToWindow('sync:updated', syncService.getStatus());
+    });
 
     const appRoot = path.resolve(__dirname, '..', '..');
     updateService = new UpdateService(
@@ -550,6 +567,7 @@ if (!gotLock) {
     backupService.startScheduler();
     aiTagger.startScheduler();
     updateService.startScheduler();
+    syncService.start();
     powerMonitor.on('suspend', () => chronoDb.flushOpenIntervals());
   });
 
@@ -560,6 +578,7 @@ if (!gotLock) {
     backupService?.stopScheduler();
     aiTagger?.stopScheduler();
     updateService?.stopScheduler();
+    syncService?.stop();
     chronoDb?.close();
   });
 }
